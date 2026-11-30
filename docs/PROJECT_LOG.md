@@ -19,6 +19,7 @@
 
 ### 已發布
 
+- **v1.3.0 預覽版**（2026-11-30）：Codex、Copilot 帳號管理與派工、清除前先存紀錄（`docs/handoff/`）。https://github.com/gordonpow/SwitchPilot/releases/tag/v1.3.0 ，commit `dc34dfd`，資產 `SwitchPilot-1.3.0.exe`（SHA-256 `0e445791…a9a7`，與 GitHub `digest` 一致），標為 Latest。
 - **v1.2.0 預覽版**（2026-11-16）：改名 SwitchPilot（資料夾搬移、環境變數 `SWITCHPILOT_*`、repo 改名）、5 小時／每週門檻分開設定。https://github.com/gordonpow/SwitchPilot/releases/tag/v1.2.0 ，commit `9d650e8`，資產 `SwitchPilot-1.2.0.exe`（SHA-256 `0b2fd371…8be4`，與 GitHub `digest` 一致）。
 - **v1.1.2 預覽版**（2026-11-15）：https://github.com/gordonpow/Switching_account/releases/tag/v1.1.2 ，commit `df7e0ab`，資產 `Claude-Account-Switcher-1.1.2.exe`（SHA-256 `c6e3ead4…26a3`）。舊版用完標記在額度恢復後不清除的修正。
 - **v1.1.1 預覽版**（2026-11-15）：https://github.com/gordonpow/Switching_account/releases/tag/v1.1.1 ，commit `58dcd07`，資產 `Claude-Account-Switcher-1.1.1.exe`（SHA-256 `7e00aa4c…ffdb`，與 GitHub `digest` 一致）。額度提前恢復（重置卡）自動解除標記並切換。
@@ -33,7 +34,7 @@
 
 ### 待辦
 
-- Codex 多帳號管理（`docs/work/codex-accounts/`）：T-1～T-7 與實作審查修正完成，未 commit；真實切換、非使用中帳號 refresh、`codex exec --no-daemon` 派工需第二個 ChatGPT 帳號與真 codex 實測。
+- Codex 多帳號管理（`docs/work/codex-accounts/`）：已於 v1.3.0 發布；真實切換、非使用中帳號 refresh、`codex exec --no-daemon` 派工需第二個 ChatGPT 帳號與真 codex 實測。
 - 使用者實測外部 CLI 切換：更新整合、重開現有 claude；不重啟模式（換帳號後執行中 claude 用新帳號、rate_limit 停下的自動送「繼續」）；restart 模式的 herdr 原視窗接續。
 - 使用者實測 Electron 版：瀏覽器登入新增兩個帳號、用量總覽（含非使用中帳號 refresh）、手動切換、安裝整合、託管 claude、調低門檻觸發自動切換。
 - 實作 diff 審查（使用者要求驗證時）。
@@ -124,3 +125,8 @@
 - 實作（M 級，主對話）：`auto_compact` 新增 `save_before_clear`（預設 true）、`resume_after_clear`（預設 false）。controller 新增 `processPendingHandoff` 狀態機：先注入存檔提示（檔名 `docs/handoff/handoff-<YYYYMMDD-HHmmss>.md`），存檔回合 stop 且 idle 後才送 /clear；期間有新輸入、stopfailure、600 秒逾時或 claude 結束就放棄並 log 警告；開啟接續時 /clear 後 3 秒且 idle（以 pid 比對）送讀檔提示。設定頁在清除模式下顯示兩個開關。
 - 實作審查（Sonnet）9 條，採用 7 條：存檔期間設定變更就放棄；送 /clear 前確認紀錄檔確實存在（AI 沒寫出就不清除）；接續提示須等 session id 已改變；新 session 已有使用者輸入就不送接續；接續失敗／逾時寫 log；對話被切換時的放棄原因。不採用：`compactInFlight` 時跳過整個 tick（tick 不重入，影響小）、app 重啟後不續做（保守行為）。typecheck 通過、900 個測試通過。未 commit。
 - 使用者要求發布，中途改為只打包 → `app/dist/SwitchPilot 1.3.0.exe` 執行中被鎖住，改輸出到 `app/dist-release/SwitchPilot 1.3.0.exe`（含清除前存紀錄功能）。`app/.gitignore` 加入 `*.tsbuildinfo`。未 commit、未發布。
+
+### 2026-11-30
+
+- 使用者問 1.3.0 為何沒推上去、為何是 11/18 的檔案 → `app/dist/` 的 1.3.0 是 11/18 打包的舊檔；11/29 的版本因舊檔被鎖住輸出在 `app/dist-release/`。依使用者要求刪除 `app/dist/SwitchPilot 1.3.0.exe`。
+- 發布 v1.3.0：typecheck 通過、900 個測試通過；commit `dc34dfd`（含 Codex、Copilot、清除前存紀錄）、tag `v1.3.0`、GitHub Release 上傳 `dist-release` 的 exe 並標為 Latest。
