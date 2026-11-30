@@ -50,7 +50,7 @@ export const ROLE_LABELS: Record<RoleId, string> = {
 export type ClaudeModel = 'opus' | 'sonnet' | 'haiku'
 
 export interface RouteEntry {
-  provider: 'claude' | 'agy'
+  provider: 'claude' | 'agy' | 'codex' | 'copilot'
   model: string
   /** agy slot id；空或省略代表全部。Claude 項目第一期忽略。 */
   accounts?: string[]
@@ -124,6 +124,7 @@ export const DEFAULT_ROUTING: Routing = {
 
 const CLAUDE_MODELS = new Set(['opus', 'sonnet', 'haiku'])
 const AGY_MODEL_RE = /^[a-z0-9][a-z0-9.-]{1,63}$/
+const CODEX_MODEL_RE = /^[a-z0-9][a-z0-9._-]*$/i
 const MAX_ENTRIES = 5
 
 function cloneDefault(): Routing {
@@ -134,11 +135,16 @@ function cloneDefault(): Routing {
 function entryError(e: unknown): string | null {
   if (!e || typeof e !== 'object') return t('route.badItem')
   const r = e as Record<string, unknown>
-  if (r.provider !== 'claude' && r.provider !== 'agy') return t('route.providerOnly')
+  if (r.provider !== 'claude' && r.provider !== 'agy' && r.provider !== 'codex' && r.provider !== 'copilot')
+    return t('route.providerOnly')
   if (typeof r.model !== 'string' || !r.model) return t('route.modelEmpty')
   if (r.provider === 'claude' && !CLAUDE_MODELS.has(r.model))
     return t('route.claudeModel')
   if (r.provider === 'agy' && !AGY_MODEL_RE.test(r.model)) return t('route.agyModel', { model: r.model })
+  if (r.provider === 'codex' && !CODEX_MODEL_RE.test(r.model))
+    return t('route.codexModel', { model: r.model })
+  if (r.provider === 'copilot' && !CODEX_MODEL_RE.test(r.model))
+    return t('route.copilotModel', { model: r.model })
   if (r.accounts !== undefined) {
     if (!Array.isArray(r.accounts) || !r.accounts.every((a) => typeof a === 'string' && a))
       return t('route.scopeList')

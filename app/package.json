@@ -1,6 +1,6 @@
 {
   "name": "switchpilot",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "SwitchPilot",
   "main": "./out/main/index.js",
   "author": "local",

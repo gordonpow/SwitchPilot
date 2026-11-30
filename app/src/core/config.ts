@@ -53,6 +53,10 @@ export interface AutoCompact {
   /** 空 = 全部；比對時忽略大小寫與結尾斜線，子資料夾也算 */
   folders: string[]
   clear_screen_after: boolean
+  /** action=clear：送 /clear 前先請 AI 把工作階段、摘要、對話紀錄寫入 docs/handoff/*.md */
+  save_before_clear: boolean
+  /** action=clear 且 save_before_clear：清除後送提示請 AI 讀取該檔接續工作 */
+  resume_after_clear: boolean
 }
 
 export const AUTO_COMPACT_DEFAULTS: AutoCompact = {
@@ -62,7 +66,9 @@ export const AUTO_COMPACT_DEFAULTS: AutoCompact = {
   action: 'compact',
   wait_seconds: 20,
   folders: [],
-  clear_screen_after: true
+  clear_screen_after: true,
+  save_before_clear: true,
+  resume_after_clear: false
 }
 
 export const DEFAULTS: Config = {
@@ -183,6 +189,8 @@ function checkAutoCompactField(
       return { v: out }
     }
     case 'clear_screen_after':
+    case 'save_before_clear':
+    case 'resume_after_clear':
       return typeof value === 'boolean' ? { v: value } : null
     default:
       return null
@@ -195,7 +203,9 @@ const AUTO_COMPACT_KEYS = [
   'action',
   'wait_seconds',
   'folders',
-  'clear_screen_after'
+  'clear_screen_after',
+  'save_before_clear',
+  'resume_after_clear'
 ] as const
 
 /**

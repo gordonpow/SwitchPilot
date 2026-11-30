@@ -29,9 +29,9 @@ Python 版：`python -m unittest discover -s tests -v`（在專案根目錄）�
 ## 架構（app/）
 
 - `src/core/`：純 Node 模組，**不得 import electron**，vitest 直接測。由 Python 版逐一移植（函式 camelCase，檔案欄位維持 snake_case）。`oauth.ts` 是新增的：用量 API（`api.anthropic.com/api/oauth/usage`）與 token refresh（`platform.claude.com/v1/oauth/token`），皆為未公開介面。
-- `src/scripts/`：`statusline`、`hook`、`runner`、`browser-open`、`switcher-run`，esbuild 打包成單檔 `resources/scripts/*.cjs`（`*.ps1` 原樣複製：`inject.ps1`、`agycred.ps1`，註解只能用英文，因 PowerShell 5.1 以系統碼頁讀無 BOM 檔）。只能 import 不含 electron 的 core 模組；statusline／hook 只用 `core/paths|storage|usage|accounts|sessions` 與 `shared/i18n`；`switcher-run` 另可用 `routing|agycred|agyaccounts|filelock|procutil|dispatchlog|claudeavail|accounts|config`，不得 import `oauth`（不做網路，額度只讀 GUI 寫的快取）。執行時先由 `nodebin.installScripts()` 以 SHA-256 比對複製到 `~/.switchpilot/bin/`，再由**系統 node** 執行（settings.json 指令、wt 啟動 runner、登入時的 `BROWSER`）。不用 Electron 執行檔，因為 portable exe 每次解壓路徑不同。
+- `src/scripts/`：`statusline`、`hook`、`runner`、`browser-open`、`switcher-run`，esbuild 打包成單檔 `resources/scripts/*.cjs`（`*.ps1` 原樣複製：`inject.ps1`、`agycred.ps1`，註解只能用英文，因 PowerShell 5.1 以系統碼頁讀無 BOM 檔）。只能 import 不含 electron 的 core 模組；statusline／hook 只用 `core/paths|storage|usage|accounts|sessions` 與 `shared/i18n`；`switcher-run` 另可用 `routing|agycred|agyaccounts|filelock|procutil|dispatchlog|claudeavail|accounts|config|codexauth|codexaccounts|codexprocs|codexmonitor|codexusagecache|copilotaccounts|copilotconfig|copilotprocs|copilotmonitor|copilotusagecache`，不得 import `oauth`、`codexusage`、`copilotusage`、`copilotcred`（不做網路，額度只讀 GUI 寫的快取）。執行時先由 `nodebin.installScripts()` 以 SHA-256 比對複製到 `~/.switchpilot/bin/`，再由**系統 node** 執行（settings.json 指令、wt 啟動 runner、登入時的 `BROWSER`）。不用 Electron 執行檔，因為 portable exe 每次解壓路徑不同。
 - `src/main/controller.ts`：所有流程（3 秒 tick、用量輪詢、自動／手動切換、登入），依賴全部可注入、不 import electron；`src/main/index.ts` 只負責 IPC 與注入 electron API。
-- 主程序 `src/main/index.ts`：單一實例、系統匣（`close_to_tray`）、開機自動啟動（`launch_at_login` → `setLoginItemSettings`，路徑用 `PORTABLE_EXECUTABLE_FILE`，參數 `--hidden` 以背景啟動；未打包時不改登錄）。關閉／系統匣決策是 `src/main/trayPolicy.ts` 的純函式。畫面為左側導覽（`NavSidebar`）＋頁面（`src/renderer/src/pages/`），帳號頁依公司分組（Anthropic、Google）。
+- 主程序 `src/main/index.ts`：單一實例、系統匣（`close_to_tray`）、開機自動啟動（`launch_at_login` → `setLoginItemSettings`，路徑用 `PORTABLE_EXECUTABLE_FILE`，參數 `--hidden` 以背景啟動；未打包時不改登錄）。關閉／系統匣決策是 `src/main/trayPolicy.ts` 的純函式。畫面為左側導覽（`NavSidebar`）＋頁面（`src/renderer/src/pages/`），帳號頁依公司分組（Anthropic、Google、OpenAI、GitHub）。
 - `src/shared/types.ts`：IPC 契約（`AppState`、`Api`、`IPC` channel 常數），main／preload／renderer 共用。
 - 多國語言 `src/shared/i18n/`（純 TS，core／scripts／renderer 共用）：`t('鍵', {參數})`，字典 `ui.ts`（renderer）與 `main.ts`（main／core／scripts），各有 `*Zh`／`*En`，鍵與參數須一致（`tests/i18n.test.ts` 檢查）。語言設定 `config.language`（`auto` 依系統：zh-TW／HK／MO／Hant 為繁中，其他英文）；`SWITCHPILOT_LANG` 只取代系統語言來源（vitest 設為 `zh-TW`）。新增介面文字一律加鍵，不得寫死中文。
 - 程序間只透過 `~/.switchpilot` 下的 JSON 檔溝通：statusline → `usage/` 與 `pidmap/<session>.json`（session ↔ claude PID ↔ 父 shell，每個 session 查一次程序表）、hook → `events/<time_ns>-<hex>.json`（檔名即水位線；kind 為 `prompt`／`stop`／`stopfailure`）、poller → `usage_api/`、runner 擁有 `runs/<id>.state.json`、controller 擁有 `runs/<id>.cmd.json`。
@@ -48,6 +48,28 @@ Python 版：`python -m unittest discover -s tests -v`（在專案根目錄）�
 - agy 額度：`daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels`，必須帶 `User-Agent: antigravity/<版本> windows/amd64`（否則 403）；由 GUI 以 `net.fetch` 查詢並寫 `agy/quota/<slot>.json`。
 - `~/.switchpilot/routing.json`：dev-workflow 各階段的供應商／模型備援清單（`core/routing.ts`）。`switcher-run.cjs` 依它與額度快取派工給 agy，輪到 Claude 時 exit 10（delegate）。額度錯誤只認結構化字樣（`RESOURCE_EXHAUSTED` 等），exit 0 且有輸出一律成功。
 - 自動整理上下文（`auto_compact`）：statusline 記錄 `context_window`；controller 在回合結束、閒置、有新 prompt（整理後 30 秒外）且超過門檻時送 `/compact`／`/clear`。
+
+## Codex（OpenAI Codex CLI）
+
+- 只支援 ChatGPT 訂閱登入。登入檔 `<codexHome>/auth.json`（`SWITCHPILOT_CODEX_HOME` 覆寫，預設 `~/.codex`；`auth_mode`、`tokens{id_token,access_token,refresh_token,account_id}`、`last_refresh`）；slot 在 `~/.switchpilot/codex/slots/`。模組：`core/codexauth|codexaccounts|codexusage|codexusagecache|codexprocs|codexmonitor`。
+- 跨程序鎖 `codex/codex.lock`：`codexaccounts` 不自帶鎖，GUI 輪詢（含 refresh，整段持鎖）、手動操作、切換、新增帳號存檔與 `switcher-run` 都要持有；GUI 拿不到鎖時手動操作回 `err.codexBusy`。使用中帳號不 refresh；非使用中帳號 token 24 小時內到期才 refresh（`auth.openai.com/oauth/token`，未實測）。
+- 用量：`chatgpt.com/backend-api/wham/usage`（`Authorization`＋`ChatGPT-Account-Id`），`primary_window`（5 小時）／`secondary_window`（每週）；GUI 以 `net.fetch` 查詢並寫 `codex/usage/<slot>.json`。
+- 程序：npm 安裝為 `node …@openai/codex/bin/codex.js` → `codex.exe`（TUI），TUI 的子程序含 `~/.codex/packages/app-server-daemon/…/codex.exe app-server`（daemon）。切換一律 restart：逐一結束互動式 codex 的非 daemon 程序（不可 killTree），有 noninteractive codex 時保留 daemon；換檔後在原 shell 注入 `codex resume --last`。
+- 自動切換（`codexTick`，掛在 `tick()` 外層，與 Claude tick 各自 try/catch）：用量 API 回 `limit_reached` 才切換；達門檻時沒有互動 codex 就直接換，有的話只通知一次。
+- 新增帳號：以 `CODEX_HOME=<codexLoginDir>` 執行 `codex login`，完成後存成 slot；目前的 `auth.json` 全程不讀寫。
+- 派工：`switcher-run` 的 codex 項目執行 `codex exec -m <model> -s workspace-write --skip-git-repo-check -C <cwd> -o <out> -`；有互動 codex、其他 codex 派工或未儲存登入時不換帳號；`--allow` 不適用。測試用 `SWITCHPILOT_CODEX_BIN`（僅 `SWITCHPILOT_TEST=1`）指向 `tests/fixtures/fake-codex.cjs`。
+- 截圖模式（`DISABLE_POLL`）與 `SWITCHPILOT_FAKE_CODEX=1` 時不偵測 codex（`codexInstalled=false`）。
+
+## Copilot（GitHub Copilot CLI）
+
+- 安裝位置 `%LOCALAPPDATA%\GitHubCopilotCLI\copilot.exe`（不在 PATH，接續與派工一律用絕對路徑）。設定資料夾 `<copilotHome>`（`SWITCHPILOT_COPILOT_HOME` → `COPILOT_HOME` → `~/.copilot`）；`config.json` 開頭有 `//` 註解（`core/copilotconfig` 讀寫時保留），目前帳號是 `lastLoggedInUser`（切換只改它，是否決定 CLI 帳號未實測）。
+- token（`gho_…`，不過期、無 refresh）在認證管理員 `https://github.com:<login>.copilot-cli` 與 `…:<login>:github.copilot-cli`，blob 為 UTF-16LE；`core/copilotcred` 透過 `agycred.ps1 -Target` 讀寫，`ensure` 只寫不存在的項目。slot（含 token）在 `~/.switchpilot/copilot/slots/`。不需要 sync back、refresh。
+- 額度：`api.github.com/copilot_internal/user`（`Authorization: token …`）的 `quota_snapshots.premium_interactions`，每月重置；GUI 以 `net.fetch` 查詢並寫 `copilot/usage/<slot>.json`。401 先改用認證管理員的 token 重查，仍失敗才標 `needs_login`；403 不標。
+- 跨程序鎖 `copilot/copilot.lock`：寫 slot、config、認證管理員、`exhausted.json` 時持有。
+- 程序：`copilot.exe`（或 node `@github/copilot`）；以子指令黑名單與 `-p`／`--acp` 等判斷非互動。`session-state/<id>/inuse.<pid>.lock` 對應 PID 與 session，切換（一律 restart）後在原 shell 注入 `<exe> --resume <id>`。
+- 自動切換（`copilotTick`）：`limit_reached`（remaining 0 且不可超額）才切；達每週門檻（`threshold_weekly`）且有互動 copilot 只通知。
+- 派工：`switcher-run` 的 copilot 項目不切換使用者登入，以 `COPILOT_GITHUB_TOKEN=<slot token>`（並移除 `GH_TOKEN`／`GITHUB_TOKEN`）執行 `copilot -p … -s --no-ask-user --no-auto-update --model <m>`；`--allow "<cmd>"` 轉 `--allow-tool shell(<cmd>)`。測試用 `SWITCHPILOT_COPILOT_BIN`（僅 `SWITCHPILOT_TEST=1`）指向 `tests/fixtures/fake-copilot.cjs`。
+- 截圖模式與 `SWITCHPILOT_FAKE_COPILOT=1` 時不偵測 copilot（`copilotInstalled=false`）。
 
 ## 不變條件
 

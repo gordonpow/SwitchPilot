@@ -102,3 +102,38 @@ export const compactDir = (): string => path.join(appDir(), 'compact')
 
 /** 模型分工設定。 */
 export const routingFile = (): string => path.join(appDir(), 'routing.json')
+
+// ---- Codex 帳號與派工 ----
+
+export function codexHome(): string {
+  // 順序：SWITCHPILOT_CODEX_HOME → codex 自己的 CODEX_HOME → ~/.codex
+  return envVar('CODEX_HOME') || process.env.CODEX_HOME || path.join(home(), '.codex')
+}
+
+export const codexAuthFile = (): string => path.join(codexHome(), 'auth.json')
+export const codexModelsCacheFile = (): string => path.join(codexHome(), 'models_cache.json')
+
+export const codexDir = (): string => path.join(appDir(), 'codex')
+export const codexSlotsDir = (): string => path.join(codexDir(), 'slots')
+export const codexUsageDir = (): string => path.join(codexDir(), 'usage')
+export const codexLoginDir = (): string => path.join(codexDir(), 'login')
+export const codexLockFile = (): string => path.join(codexDir(), 'codex.lock')
+export const codexExhaustedFile = (): string => path.join(codexDir(), 'exhausted.json')
+
+// ---- Copilot 帳號與派工 ----
+
+export function copilotHome(): string {
+  // 順序：SWITCHPILOT_COPILOT_HOME → copilot 自己的 COPILOT_HOME → ~/.copilot
+  return envVar('COPILOT_HOME') || process.env.COPILOT_HOME || path.join(home(), '.copilot')
+}
+
+export const copilotConfigFile = (): string => path.join(copilotHome(), 'config.json')
+export const copilotSessionDir = (): string => path.join(copilotHome(), 'session-state')
+
+export const copilotDir = (): string => path.join(appDir(), 'copilot')
+export const copilotSlotsDir = (): string => path.join(copilotDir(), 'slots')
+export const copilotUsageDir = (): string => path.join(copilotDir(), 'usage')
+export const copilotLoginDir = (): string => path.join(copilotDir(), 'login')
+export const copilotLockFile = (): string => path.join(copilotDir(), 'copilot.lock')
+export const copilotExhaustedFile = (): string => path.join(copilotDir(), 'exhausted.json')
+

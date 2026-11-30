@@ -5,3 +5,4 @@ resources/scripts
 .eslintcache
 *.log*
 dist-*
+*.tsbuildinfo

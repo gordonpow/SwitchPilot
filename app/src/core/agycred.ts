@@ -25,7 +25,7 @@ export type ExecFn = (
   input?: string
 ) => Promise<{ code: number | null; stdout: string }>
 
-const defaultExec: ExecFn = (file, args, opts, input) =>
+export const defaultExec: ExecFn = (file, args, opts, input) =>
   new Promise((resolve) => {
     try {
       const child = execFile(file, args, { ...opts, encoding: 'utf8' }, (err, stdout) => {

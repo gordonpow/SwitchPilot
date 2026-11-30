@@ -86,7 +86,9 @@ describe('auto_compact', () => {
       action: 'compact',
       wait_seconds: 20,
       folders: [],
-      clear_screen_after: true
+      clear_screen_after: true,
+      save_before_clear: true,
+      resume_after_clear: false
     })
   })
 
@@ -169,6 +171,26 @@ describe('auto_compact', () => {
     const m = config.mergeAutoCompact(D, { clear_screen_after: false })
     expect(m?.clear_screen_after).toBe(false)
     expect(config.mergeAutoCompact(D, { clear_screen_after: 'bad' })).toBeNull()
+  })
+
+  it('save_before_clear／resume_after_clear：預設 true／false、壞值回預設、mergeAutoCompact 支援', () => {
+    storage.writeJsonAtomic(paths.configFile(), {
+      auto_compact: { save_before_clear: 'yes', resume_after_clear: 1 }
+    })
+    expect(config.load().auto_compact).toMatchObject({
+      save_before_clear: true,
+      resume_after_clear: false
+    })
+    storage.writeJsonAtomic(paths.configFile(), {
+      auto_compact: { save_before_clear: false, resume_after_clear: true }
+    })
+    expect(config.load().auto_compact).toMatchObject({
+      save_before_clear: false,
+      resume_after_clear: true
+    })
+    const m = config.mergeAutoCompact(D, { save_before_clear: false, resume_after_clear: true })
+    expect(m).toMatchObject({ save_before_clear: false, resume_after_clear: true })
+    expect(config.mergeAutoCompact(D, { resume_after_clear: 'bad' })).toBeNull()
   })
 })
 

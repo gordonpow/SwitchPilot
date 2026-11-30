@@ -481,8 +481,8 @@ export function resumeArgs(cmdline: string, sessionId: string, prompt: string | 
   return kept
 }
 
-/** 產生 `claude ...` 一行指令；無法安全引用時回傳 null。 */
-export function shellLine(kind: 'powershell' | 'cmd', args: string[]): string | null {
+/** 把參數逐一加上 shell 引號；無法安全引用時回傳 null。 */
+export function quoteShellArgs(kind: 'powershell' | 'cmd', args: string[]): string[] | null {
   const parts: string[] = []
   for (const a of args) {
     if (a === '' || a.endsWith('\\') || /[\x00-\x1f\x7f]/.test(a)) return null
@@ -494,6 +494,13 @@ export function shellLine(kind: 'powershell' | 'cmd', args: string[]): string | 
       parts.push(`"${a}"`)
     }
   }
+  return parts
+}
+
+/** 產生 `claude ...` 一行指令；無法安全引用時回傳 null。 */
+export function shellLine(kind: 'powershell' | 'cmd', args: string[]): string | null {
+  const parts = quoteShellArgs(kind, args)
+  if (!parts) return null
   return ['claude', ...parts].join(' ')
 }
 

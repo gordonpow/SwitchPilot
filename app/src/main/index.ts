@@ -190,6 +190,8 @@ function setupController(): Controller {
     // Chromium 網路堆疊：使用 Windows 憑證存放區與系統 proxy（Node fetch 不信任攔截用根憑證）
     fetchImpl: ((input, init) => net.fetch(input as string, init as RequestInit)) as typeof fetch,
     agyFetch: ((input, init) => net.fetch(input as string, init as RequestInit)) as typeof fetch,
+    codexFetch: ((input, init) => net.fetch(input as string, init as RequestInit)) as typeof fetch,
+    copilotFetch: ((input, init) => net.fetch(input as string, init as RequestInit)) as typeof fetch,
     push: (state) => {
       if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send(IPC.push, state)
       try {
@@ -255,6 +257,20 @@ function setupController(): Controller {
   ipcMain.handle(IPC.agyCancelLogin, () => c.agyCancelLogin())
   ipcMain.handle(IPC.agyFinishLogin, () => c.agyFinishLogin())
   ipcMain.handle(IPC.agyRefreshQuota, () => c.agyRefreshQuota())
+  ipcMain.handle(IPC.codexSaveCurrent, (_e, name?: string) => c.codexSaveCurrent(name))
+  ipcMain.handle(IPC.codexSwitch, (_e, id: string) => c.codexSwitch(id))
+  ipcMain.handle(IPC.codexRename, (_e, id: string, name: string) => c.codexRename(id, name))
+  ipcMain.handle(IPC.codexDelete, (_e, id: string) => c.codexDelete(id))
+  ipcMain.handle(IPC.codexStartLogin, () => c.codexStartLogin())
+  ipcMain.handle(IPC.codexCancelLogin, () => c.codexCancelLogin())
+  ipcMain.handle(IPC.codexRefreshUsage, () => c.codexRefreshUsage())
+  ipcMain.handle(IPC.copilotSaveCurrent, (_e, name?: string) => c.copilotSaveCurrent(name))
+  ipcMain.handle(IPC.copilotSwitch, (_e, id: string) => c.copilotSwitch(id))
+  ipcMain.handle(IPC.copilotRename, (_e, id: string, name: string) => c.copilotRename(id, name))
+  ipcMain.handle(IPC.copilotDelete, (_e, id: string) => c.copilotDelete(id))
+  ipcMain.handle(IPC.copilotStartLogin, () => c.copilotStartLogin())
+  ipcMain.handle(IPC.copilotCancelLogin, () => c.copilotCancelLogin())
+  ipcMain.handle(IPC.copilotRefreshUsage, () => c.copilotRefreshUsage())
   ipcMain.handle(IPC.setRouting, (_e, r) => c.setRouting(r))
   ipcMain.handle(IPC.checkUpdate, () => c.checkUpdate())
   ipcMain.handle(IPC.downloadUpdate, () => c.downloadUpdate())

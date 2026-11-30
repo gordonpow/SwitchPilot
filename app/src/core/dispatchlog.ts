@@ -10,7 +10,7 @@ export interface RunningRecord {
   pid: number
   child_pid?: number
   role: RoleId
-  provider: 'agy'
+  provider: 'agy' | 'codex' | 'copilot'
   model: string
   slot_id: string
   account: string // email
@@ -22,11 +22,13 @@ export interface RunningRecord {
 export interface DispatchRecord {
   id: string
   status: 'ok' | 'delegate' | 'failed'
-  provider: 'claude' | 'agy' | null
+  provider: 'claude' | 'agy' | 'codex' | 'copilot' | null
   model: string | null
   agy_account_email?: string
+  codex_account_email?: string
+  copilot_account_login?: string
   attempts: Array<{
-    provider: 'claude' | 'agy'
+    provider: 'claude' | 'agy' | 'codex' | 'copilot'
     model: string
     account?: string
     outcome: string

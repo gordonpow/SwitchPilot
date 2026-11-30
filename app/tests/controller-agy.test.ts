@@ -1,6 +1,6 @@
 // controller 的 agy 帳號：新增流程（R-1）、切換、額度 poller、模型分工。全部使用假的認證管理員、假程序表、假 fetch。
 import * as fs from 'node:fs'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AgyCred, AgyCredOps } from '../src/core/agycred'
 import { listAgySlots } from '../src/core/agyaccounts'
 import { readAgyQuota, writeAgyQuota } from '../src/core/agyquota'
@@ -277,18 +277,24 @@ describe('Controller agy', () => {
       storage.writeJsonAtomic(paths.agyLoginBackupFile(), { user: 'ua', blob: A, started_at: 1 })
       const ops = fakeOps(null)
       const c = make(ops)
+      // 建構子也會非同步呼叫一次 restore；兩次互搶鎖，等結果穩定再檢查
       await c.restoreAgyLoginBackup()
-      expect(ops.cur?.blob).toBe(A)
-      expect(backupExists()).toBe(false)
+      await vi.waitFor(() => {
+        expect(ops.cur?.blob).toBe(A)
+        expect(backupExists()).toBe(false)
+        expect(lockFree()).toBe(true)
+      })
 
       storage.writeJsonAtomic(paths.agyLoginBackupFile(), { user: 'ua', blob: A, started_at: 1 })
       const ops2 = fakeOps({ user: 'ub', blob: B })
       const c2 = make(ops2)
       await c2.restoreAgyLoginBackup()
+      await vi.waitFor(() => {
+        expect(backupExists()).toBe(false)
+        expect(lockFree()).toBe(true)
+      })
       expect(ops2.cur?.blob).toBe(B)
       expect(ops2.writes).toHaveLength(0)
-      expect(backupExists()).toBe(false)
-      expect(lockFree()).toBe(true)
     })
 
     it('取鎖後才出現登記也會被擋：新增 agy 帳號流程釋放鎖並回傳 BUSY', async () => {

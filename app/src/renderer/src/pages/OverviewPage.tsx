@@ -198,6 +198,86 @@ export function OverviewPage({
                   </ul>
                 )}
               </section>
+              {state.codexInstalled && (
+                <section aria-label={t('overview.openaiSummary')}>
+                  <h3 className="px-2 pb-1 text-xs font-semibold text-muted-foreground">
+                    OpenAI · {state.codexAccounts.length}
+                  </h3>
+                  {state.codexAccounts.length === 0 ? (
+                    <p className="px-2 text-xs text-muted-foreground">{t('overview.noAccounts')}</p>
+                  ) : (
+                    <ul>
+                      {state.codexAccounts.map((a) => {
+                        const f = a.usage?.fiveHour ?? null
+                        const w = a.usage?.weekly ?? null
+                        const fp = f ? Math.round(f.usedPercent) : null
+                        const wp = w ? Math.round(w.usedPercent) : null
+                        return (
+                          <RowShell key={a.id} name={a.name} active={a.active} tag="Codex" onClick={toAccounts}>
+                            <div className={cn('flex flex-1 gap-3', a.stale && 'opacity-50')}>
+                              <MiniBar
+                                label={t('usage.fiveHour')}
+                                pct={fp}
+                                color={usageColor(fp ?? 0, th)}
+                                text={fp === null ? t('usage.noData') : `${fp}%`}
+                                reset={formatReset(f?.resetsAt, Date.now())}
+                              />
+                              <MiniBar
+                                label={t('usage.sevenDay')}
+                                pct={wp}
+                                color={usageColor(wp ?? 0, thWeekly)}
+                                text={wp === null ? t('usage.noData') : `${wp}%`}
+                                reset={formatReset(w?.resetsAt, Date.now())}
+                              />
+                            </div>
+                          </RowShell>
+                        )
+                      })}
+                    </ul>
+                  )}
+                </section>
+              )}
+              {state.copilotInstalled && (
+                <section aria-label={t('overview.githubSummary')}>
+                  <h3 className="px-2 pb-1 text-xs font-semibold text-muted-foreground">
+                    GitHub · {state.copilotAccounts.length}
+                  </h3>
+                  {state.copilotAccounts.length === 0 ? (
+                    <p className="px-2 text-xs text-muted-foreground">{t('overview.noAccounts')}</p>
+                  ) : (
+                    <ul>
+                      {state.copilotAccounts.map((a) => {
+                        const u = a.usage
+                        const p = u?.premium ?? null
+                        const unlimited = p?.unlimited ?? false
+                        const pct = p && !unlimited ? Math.round(p.usedPercent) : null
+                        let text = t('usage.noData')
+                        let color = 'bg-muted'
+                        if (unlimited) {
+                          text = t('copilot.unlimited')
+                          color = 'bg-emerald-500'
+                        } else if (pct !== null) {
+                          text = `${pct}%`
+                          color = usageColor(pct, thWeekly)
+                        }
+                        return (
+                          <RowShell key={a.id} name={a.name} active={a.active} tag="Copilot" onClick={toAccounts}>
+                            <div className={cn('flex flex-1 gap-3', a.stale && 'opacity-50')}>
+                              <MiniBar
+                                label={t('copilot.premiumLabel')}
+                                pct={pct}
+                                color={color}
+                                text={text}
+                                reset={unlimited ? null : formatReset(u?.resetsAt, Date.now())}
+                              />
+                            </div>
+                          </RowShell>
+                        )
+                      })}
+                    </ul>
+                  )}
+                </section>
+              )}
             </CardContent>
           </Card>
           <EventLog events={state.events} limit={8} onViewAll={() => onNavigate('events')} />

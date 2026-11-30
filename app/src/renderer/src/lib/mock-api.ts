@@ -1,4 +1,13 @@
-import type { AccountView, AgyAccountView, Api, AppState, Result, Routing } from '../../../shared/types'
+import type {
+  AccountView,
+  AgyAccountView,
+  Api,
+  AppState,
+  CodexAccountView,
+  CopilotAccountView,
+  Result,
+  Routing
+} from '../../../shared/types'
 
 // 純瀏覽器預覽用的假 API：window.api 不存在時由 main.tsx 安裝。
 const now = (): number => Math.floor(Date.now() / 1000)
@@ -20,6 +29,107 @@ const defaultRouting = (): Routing => ({
     docs: [{ provider: 'claude', model: 'haiku' }]
   }
 })
+
+function copilotInitial(t: number): CopilotAccountView[] {
+  const d = new Date(t * 1000)
+  // 下個月 1 日 00:00 UTC
+  const nextMonth = Math.floor(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1) / 1000)
+  return [
+    {
+      id: 'g1',
+      name: '主要 Copilot',
+      login: 'octocat',
+      plan: 'individual',
+      active: true,
+      needs_login: false,
+      usage: {
+        ts: t,
+        plan: 'individual',
+        sku: 'free_limited_copilot',
+        premium: {
+          entitlement: 300,
+          remaining: 180,
+          usedPercent: 40,
+          unlimited: false,
+          overagePermitted: false
+        },
+        resetsAt: nextMonth,
+        limitReached: false,
+        error: null,
+        errorKind: null
+      },
+      stale: false,
+      error: null,
+      error_kind: null
+    },
+    {
+      id: 'g2',
+      name: '公司 Copilot',
+      login: 'octo-work',
+      plan: 'business',
+      active: false,
+      needs_login: false,
+      usage: {
+        ts: t,
+        plan: 'business',
+        sku: 'copilot_for_business_seat',
+        premium: {
+          entitlement: 0,
+          remaining: 0,
+          usedPercent: 0,
+          unlimited: true,
+          overagePermitted: false
+        },
+        resetsAt: nextMonth,
+        limitReached: false,
+        error: null,
+        errorKind: null
+      },
+      stale: false,
+      error: null,
+      error_kind: null
+    }
+  ]
+}
+
+function codexInitial(t: number): CodexAccountView[] {
+  return [
+    {
+      id: 'c1',
+      name: '主要 Codex',
+      email: 'main@example.com',
+      plan: 'plus',
+      active: true,
+      needs_login: false,
+      usage: {
+        ts: t,
+        fiveHour: { usedPercent: 42, resetsAt: t + 3 * 3600 },
+        weekly: { usedPercent: 18, resetsAt: t + 4 * 86400 },
+        limitReached: false
+      },
+      error: null,
+      error_kind: null,
+      stale: false
+    },
+    {
+      id: 'c2',
+      name: '備用 Codex',
+      email: 'spare-codex@example.com',
+      plan: 'pro',
+      active: false,
+      needs_login: false,
+      usage: {
+        ts: t,
+        fiveHour: { usedPercent: 5, resetsAt: t + 4 * 3600 },
+        weekly: { usedPercent: 60, resetsAt: t + 2 * 86400 },
+        limitReached: false
+      },
+      error: null,
+      error_kind: null,
+      stale: false
+    }
+  ]
+}
 
 function agyInitial(t: number): AgyAccountView[] {
   return [
@@ -114,6 +224,21 @@ function initial(): AppState {
   ]
   const agyAccounts = agyInitial(t)
   return {
+    codexInstalled: true,
+    codexAuthState: 'ok',
+    codexAccounts: codexInitial(t),
+    codexLogin: { state: 'idle' },
+    codexCurrent: 'c1',
+    codexQuerying: false,
+    codexModels: ['gpt-6.1-sol', 'gpt-6.1-mini'],
+    copilotInstalled: true,
+    copilotVersion: '1.0.113',
+    copilotAuthState: 'ok',
+    copilotAccounts: copilotInitial(t),
+    copilotLogin: { state: 'idle' },
+    copilotCurrent: 'g1',
+    copilotQuerying: false,
+    copilotModels: ['auto'],
     agyAccounts,
     agyLogin: { state: 'idle', email: null, message: null },
     agyCurrent: { email: 'work@example.com', unsaved: false },
@@ -188,7 +313,9 @@ function initial(): AppState {
         action: 'compact',
         wait_seconds: 20,
         folders: [],
-        clear_screen_after: true
+        clear_screen_after: true,
+        save_before_clear: true,
+        resume_after_clear: false
       },
       close_to_tray: false,
       launch_at_login: false,
@@ -396,6 +523,66 @@ export function installMockApi(): void {
     agyRefreshQuota: async () => {
       push({ agyQuerying: true })
       setTimeout(() => push({ agyQuerying: false }), 1000)
+      return ok
+    },
+    codexSaveCurrent: (name) => done(`已儲存 Codex 帳號「${name ?? ''}」`),
+    codexSwitch: async (id) => {
+      push({
+        codexAccounts: state.codexAccounts.map((a) => ({ ...a, active: a.id === id })),
+        codexCurrent: id
+      })
+      return done('已切換 Codex 帳號')
+    },
+    codexRename: async (id, name) => {
+      push({ codexAccounts: state.codexAccounts.map((a) => (a.id === id ? { ...a, name } : a)) })
+      return ok
+    },
+    codexDelete: async (id) => {
+      push({ codexAccounts: state.codexAccounts.filter((a) => a.id !== id) })
+      return ok
+    },
+    codexStartLogin: async () => {
+      push({ codexLogin: { state: 'waiting', message: '請在瀏覽器完成 Codex 登入' } })
+      setTimeout(() => push({ codexLogin: { state: 'done', message: '已新增 new@example.com' } }), 2500)
+      return ok
+    },
+    codexCancelLogin: async () => {
+      push({ codexLogin: { state: 'idle' } })
+      return ok
+    },
+    codexRefreshUsage: async () => {
+      push({ codexQuerying: true })
+      setTimeout(() => push({ codexQuerying: false }), 1000)
+      return ok
+    },
+    copilotSaveCurrent: (name) => done(`已儲存 Copilot 帳號「${name ?? ''}」`),
+    copilotSwitch: async (id) => {
+      push({
+        copilotAccounts: state.copilotAccounts.map((a) => ({ ...a, active: a.id === id })),
+        copilotCurrent: id
+      })
+      return done('已切換 Copilot 帳號')
+    },
+    copilotRename: async (id, name) => {
+      push({ copilotAccounts: state.copilotAccounts.map((a) => (a.id === id ? { ...a, name } : a)) })
+      return ok
+    },
+    copilotDelete: async (id) => {
+      push({ copilotAccounts: state.copilotAccounts.filter((a) => a.id !== id) })
+      return ok
+    },
+    copilotStartLogin: async () => {
+      push({ copilotLogin: { state: 'waiting', message: '請在瀏覽器完成 GitHub 登入' } })
+      setTimeout(() => push({ copilotLogin: { state: 'done', message: '已新增 new-user' } }), 2500)
+      return ok
+    },
+    copilotCancelLogin: async () => {
+      push({ copilotLogin: { state: 'idle' } })
+      return ok
+    },
+    copilotRefreshUsage: async () => {
+      push({ copilotQuerying: true })
+      setTimeout(() => push({ copilotQuerying: false }), 1000)
       return ok
     },
     setRouting: async (r) => {

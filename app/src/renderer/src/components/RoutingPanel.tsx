@@ -22,15 +22,20 @@ const clone = (r: Routing): Routing => JSON.parse(JSON.stringify(r)) as Routing
 function AccountPicker({
   accounts,
   value,
-  onChange
+  onChange,
+  emptyKey = 'routing.scopeAllNoAccounts'
 }: {
-  accounts: AgyAccountView[]
+  accounts: Pick<AgyAccountView, 'id' | 'name' | 'email'>[]
   value: string[]
   onChange: (v: string[]) => void
+  emptyKey?:
+    | 'routing.scopeAllNoAccounts'
+    | 'routing.scopeAllNoCodexAccounts'
+    | 'routing.scopeAllNoCopilotAccounts'
 }): React.JSX.Element {
   const t = useT()
   if (accounts.length === 0) {
-    return <p className="text-xs text-muted-foreground">{t('routing.scopeAllNoAccounts')}</p>
+    return <p className="text-xs text-muted-foreground">{t(emptyKey)}</p>
   }
   return (
     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
@@ -58,8 +63,31 @@ function AccountPicker({
   )
 }
 
+type NonClaudeProvider = 'agy' | 'codex' | 'copilot'
+
+const SCOPE_EMPTY_KEY = {
+  agy: 'routing.scopeAllNoAccounts',
+  codex: 'routing.scopeAllNoCodexAccounts',
+  copilot: 'routing.scopeAllNoCopilotAccounts'
+} as const
+
+/** 依供應商取可選帳號；Copilot 以 login 顯示在 email 位置。 */
+function accountsOf(
+  state: AppState,
+  p: NonClaudeProvider
+): Pick<AgyAccountView, 'id' | 'name' | 'email'>[] {
+  if (p === 'codex') return state.codexAccounts
+  if (p === 'copilot')
+    return state.copilotAccounts.map((a) => ({ id: a.id, name: a.name, email: a.login }))
+  return state.agyAccounts
+}
+
+function modelsOf(state: AppState, p: NonClaudeProvider): string[] {
+  return p === 'codex' ? state.codexModels : p === 'copilot' ? state.copilotModels : state.agyModels
+}
+
 interface AddForm {
-  provider: 'claude' | 'agy'
+  provider: 'claude' | 'agy' | 'codex' | 'copilot'
   model: string
   accounts: string[]
 }
@@ -100,8 +128,8 @@ export function RoutingPanel({ state }: Props): React.JSX.Element {
     const model = form.model.trim()
     if (!model) return
     const entry: RouteEntry =
-      form.provider === 'agy' && form.accounts.length > 0
-        ? { provider: 'agy', model, accounts: form.accounts }
+      form.provider !== 'claude' && form.accounts.length > 0
+        ? { provider: form.provider, model, accounts: form.accounts }
         : { provider: form.provider, model }
     setList(role, [...draft.roles[role], entry])
     setAdding(null)
@@ -189,7 +217,9 @@ export function RoutingPanel({ state }: Props): React.JSX.Element {
                           variant="outline"
                           className={cn(
                             'min-w-0 max-w-full truncate',
-                            e.provider === 'agy' && 'border-sky-500/40 text-sky-300'
+                            e.provider === 'agy' && 'border-sky-500/40 text-sky-300',
+                            e.provider === 'codex' && 'border-emerald-500/40 text-emerald-300',
+                            e.provider === 'copilot' && 'border-sky-500/40 text-sky-300'
                           )}
                         >
                           {entryLabel(e)}
@@ -229,10 +259,11 @@ export function RoutingPanel({ state }: Props): React.JSX.Element {
                           </Button>
                         </div>
                       </div>
-                      {e.provider === 'agy' ? (
+                      {e.provider !== 'claude' ? (
                         <div className="pl-6">
                           <AccountPicker
-                            accounts={state.agyAccounts}
+                            accounts={accountsOf(state, e.provider)}
+                            emptyKey={SCOPE_EMPTY_KEY[e.provider]}
                             value={e.accounts ?? []}
                             onChange={(v) =>
                               setList(
@@ -266,8 +297,11 @@ export function RoutingPanel({ state }: Props): React.JSX.Element {
                           value={form.provider}
                           onValueChange={(v) =>
                             setForm({
-                              provider: v as 'claude' | 'agy',
-                              model: v === 'claude' ? 'sonnet' : (state.agyModels[0] ?? ''),
+                              provider: v as AddForm['provider'],
+                              model:
+                                v === 'claude'
+                                  ? 'sonnet'
+                                  : (modelsOf(state, v as NonClaudeProvider)[0] ?? ''),
                               accounts: []
                             })
                           }
@@ -278,6 +312,8 @@ export function RoutingPanel({ state }: Props): React.JSX.Element {
                           <SelectContent>
                             <SelectItem value="claude">Claude</SelectItem>
                             <SelectItem value="agy">agy</SelectItem>
+                            <SelectItem value="codex">Codex</SelectItem>
+                            <SelectItem value="copilot">Copilot</SelectItem>
                           </SelectContent>
                         </Select>
                       </div>
@@ -299,14 +335,26 @@ export function RoutingPanel({ state }: Props): React.JSX.Element {
                         ) : (
                           <>
                             <Input
-                              aria-label={t('routing.agyModel')}
-                              list="agy-model-options"
+                              aria-label={
+                                form.provider === 'codex'
+                                  ? t('routing.codexModel')
+                                  : form.provider === 'copilot'
+                                    ? t('routing.copilotModel')
+                                    : t('routing.agyModel')
+                              }
+                              list={`${form.provider}-model-options`}
                               value={form.model}
-                              placeholder={t('routing.modelPlaceholder')}
+                              placeholder={
+                                form.provider === 'codex'
+                                  ? t('routing.codexModelPlaceholder')
+                                  : form.provider === 'copilot'
+                                    ? t('routing.copilotModelPlaceholder')
+                                    : t('routing.modelPlaceholder')
+                              }
                               onChange={(e) => setForm({ ...form, model: e.target.value })}
                             />
-                            <datalist id="agy-model-options">
-                              {state.agyModels.map((m) => (
+                            <datalist id={`${form.provider}-model-options`}>
+                              {modelsOf(state, form.provider).map((m) => (
                                 <option key={m} value={m} />
                               ))}
                             </datalist>
@@ -314,9 +362,10 @@ export function RoutingPanel({ state }: Props): React.JSX.Element {
                         )}
                       </div>
                     </div>
-                    {form.provider === 'agy' && (
+                    {form.provider !== 'claude' && (
                       <AccountPicker
-                        accounts={state.agyAccounts}
+                        accounts={accountsOf(state, form.provider)}
+                        emptyKey={SCOPE_EMPTY_KEY[form.provider]}
                         value={form.accounts}
                         onChange={(v) => setForm({ ...form, accounts: v })}
                       />

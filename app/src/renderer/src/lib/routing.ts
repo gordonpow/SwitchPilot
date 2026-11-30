@@ -38,9 +38,13 @@ export const CLAUDE_MODELS = ['opus', 'sonnet', 'haiku'] as const
 
 export const MAX_ENTRIES = 5
 
-/** 項目的顯示文字，例如「Claude Opus」「agy · claude-sonnet-4-6」。 */
+/** 項目的顯示文字，例如「Claude Opus」「agy · claude-sonnet-4-6」「Codex · gpt-6.1-sol」「Copilot · auto」。 */
 export function entryLabel(e: RouteEntry): string {
   return e.provider === 'claude'
     ? `Claude ${e.model.charAt(0).toUpperCase()}${e.model.slice(1)}`
-    : `agy · ${e.model}`
+    : e.provider === 'codex'
+      ? `Codex · ${e.model}`
+      : e.provider === 'copilot'
+        ? `Copilot · ${e.model}`
+        : `agy · ${e.model}`
 }

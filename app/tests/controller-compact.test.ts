@@ -301,15 +301,197 @@ describe('Controller 自動整理上下文', () => {
     expect(submits).toHaveLength(1)
   })
 
-  it('action=clear：送 /clear', async () => {
+  it('action=clear 且不先存紀錄：直接送 /clear', async () => {
     reset()
     world([base()])
-    const ctl = make({ action: 'clear' })
+    const ctl = make({ action: 'clear', save_before_clear: false })
     await run(ctl)
     expect(submits).toEqual([{ pid: 10, text: '/clear' }])
     expect(ctl.getState().events.some((e) => e.text.includes('/clear'))).toBe(true)
   })
 
+  describe('action=clear 先存工作紀錄（save_before_clear）', () => {
+    const FILE_RE = /docs\/handoff\/handoff-\d{8}-\d{6}\.md/
+    const projDir = (): string => path.join(root(), 'proj')
+    /** 模擬 AI 寫出紀錄檔 */
+    function writeHandoff(text: string): void {
+      const f = path.join(projDir(), FILE_RE.exec(text)![0])
+      fs.mkdirSync(path.dirname(f), { recursive: true })
+      fs.writeFileSync(f, '# handoff')
+    }
+    function fresh(): void {
+      for (const d of [paths.compactDir(), paths.eventsDir(), paths.usageDir(), projDir()])
+        fs.rmSync(d, { recursive: true, force: true })
+      reset()
+      world([base({ cwd: projDir() })])
+    }
+    const warned = (ctl: Controller, s: string): boolean =>
+      ctl.getState().events.some((e) => e.text.includes(s))
+
+    it('先送存檔提示；存檔回合 stop、idle 且檔案存在後才送 /clear；不自動接續', async () => {
+      fresh()
+      const ctl = make({ action: 'clear' })
+      await run(ctl)
+      expect(submits).toHaveLength(1)
+      expect(FILE_RE.test(submits[0].text)).toBe(true)
+      // 已在存檔中：不重送存檔提示
+      clock += 5000
+      await run(ctl)
+      expect(submits).toHaveLength(1)
+      // 存檔回合進行中：不送 /clear
+      writeEvent(SID_A, 'prompt', 0)
+      recs[0].status = 'busy'
+      clock += 10_000
+      await ctl.tick()
+      expect(submits).toHaveLength(1)
+      // 回合結束但 sessions 檔尚未 idle：仍不送
+      writeHandoff(submits[0].text)
+      writeEvent(SID_A, 'stop', 0)
+      clock += 3000
+      await ctl.tick()
+      expect(submits).toHaveLength(1)
+      recs[0].status = 'idle'
+      await ctl.tick()
+      expect(submits.map((x) => x.text)).toEqual([submits[0].text, '/clear'])
+      clock += 30_000
+      await run(ctl)
+      await ctl.tick()
+      expect(submits).toHaveLength(2)
+    })
+
+    it('存檔期間 30 秒內的 prompt（存檔提示本身）不算新輸入', async () => {
+      fresh()
+      const ctl = make({ action: 'clear' })
+      await run(ctl)
+      writeEvent(SID_A, 'prompt', -29) // sentAt + 29 秒
+      clock += 40_000
+      writeHandoff(submits[0].text)
+      writeEvent(SID_A, 'stop', 0)
+      await ctl.tick()
+      expect(submits[1]?.text).toBe('/clear')
+    })
+
+    it('resume_after_clear：/clear 後須 session id 已改變、滿 3 秒且 idle，才送讀取紀錄的提示', async () => {
+      fresh()
+      const ctl = make({ action: 'clear', resume_after_clear: true })
+      await run(ctl)
+      const file = FILE_RE.exec(submits[0].text)![0]
+      clock += 5000
+      writeHandoff(submits[0].text)
+      writeEvent(SID_A, 'stop', 0)
+      await ctl.tick()
+      expect(submits[1].text).toBe('/clear')
+      clock += 4000
+      await ctl.tick() // session id 尚未改變 → 不送
+      expect(submits).toHaveLength(2)
+      recs[0].sessionId = SID_B
+      await ctl.tick()
+      expect(submits).toHaveLength(3)
+      expect(submits[2].text).toContain(file)
+      clock += 10_000
+      await ctl.tick()
+      expect(submits).toHaveLength(3)
+    })
+
+    it('resume_after_clear：使用者已在新 session 輸入則不送；60 秒仍未就緒則放棄並 log', async () => {
+      fresh()
+      const ctl = make({ action: 'clear', resume_after_clear: true })
+      await run(ctl)
+      clock += 5000
+      writeHandoff(submits[0].text)
+      writeEvent(SID_A, 'stop', 0)
+      await ctl.tick()
+      recs[0].sessionId = SID_B
+      clock += 1000
+      writeEvent(SID_B, 'prompt', 0)
+      clock += 5000
+      await ctl.tick()
+      expect(submits).toHaveLength(2)
+
+      fresh()
+      const c2 = make({ action: 'clear', resume_after_clear: true })
+      await run(c2)
+      clock += 5000
+      writeHandoff(submits[0].text)
+      writeEvent(SID_A, 'stop', 0)
+      await c2.tick()
+      recs[0].sessionId = SID_B
+      recs[0].status = 'busy'
+      clock += 61_000
+      await c2.tick()
+      expect(submits).toHaveLength(2)
+      expect(warned(c2, '未送出接續提示')).toBe(true)
+    })
+
+    it('存檔期間有新輸入、回合失敗、逾時、claude 結束、設定變更、檔案不存在、對話被切換：不送 /clear', async () => {
+      const scenarios: ((ctl: Controller) => Promise<void>)[] = [
+        async (ctl) => {
+          clock += 40_000
+          writeEvent(SID_A, 'prompt', 0)
+          writeEvent(SID_A, 'stop', 0)
+          await ctl.tick()
+        },
+        async (ctl) => {
+          clock += 5000
+          writeEvent(SID_A, 'stopfailure', 0)
+          await ctl.tick()
+        },
+        async (ctl) => {
+          clock += 601_000
+          await ctl.tick()
+          writeEvent(SID_A, 'stop', 0)
+          await ctl.tick()
+        },
+        async (ctl) => {
+          clock += 5000
+          alive.delete(10)
+          writeEvent(SID_A, 'stop', 0)
+          await ctl.tick()
+        },
+        async (ctl) => {
+          expect((await ctl.setConfig({ auto_compact: { action: 'compact' } })).ok).toBe(true)
+          clock += 5000
+          writeEvent(SID_A, 'stop', 0)
+          await ctl.tick()
+        },
+        async (ctl) => {
+          // AI 回合結束但沒有寫出檔案
+          clock += 5000
+          writeEvent(SID_A, 'stop', 0)
+          await ctl.tick()
+        },
+        async (ctl) => {
+          clock += 5000
+          recs[0].sessionId = SID_B
+          writeEvent(SID_A, 'stop', 0)
+          await ctl.tick()
+        }
+      ]
+      for (const [i, sc] of scenarios.entries()) {
+        fresh()
+        const ctl = make({ action: 'clear' })
+        await run(ctl)
+        expect(submits).toHaveLength(1)
+        if (i !== 5) writeHandoff(submits[0].text)
+        await sc(ctl)
+        expect(submits.some((x) => x.text === '/clear'), `scenario ${i}`).toBe(false)
+        expect(warned(ctl, '未執行 /clear'), `scenario ${i}`).toBe(true)
+      }
+    })
+
+    it('存檔提示送出失敗：不建立待處理，log 警告', async () => {
+      fresh()
+      submitOk = false
+      const ctl = make({ action: 'clear' })
+      await run(ctl)
+      expect(warned(ctl, '無法送出 /clear')).toBe(true)
+      submitOk = true
+      clock += 5000
+      writeEvent(SID_A, 'stop', 0)
+      await ctl.tick()
+      expect(submits).toHaveLength(1)
+    })
+  })
   it('資料夾過濾：空 = 全部；忽略大小寫與結尾斜線；子資料夾算；不符不送', async () => {
     const cases: [string[], boolean][] = [
       [[], true],

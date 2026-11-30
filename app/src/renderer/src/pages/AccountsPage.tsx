@@ -2,6 +2,8 @@ import { Globe, Plus, RefreshCw, Save, Terminal } from 'lucide-react'
 import type { AccountView, AppState } from '../../../shared/types'
 import { AccountCard } from '@/components/AccountCard'
 import { AgySection, type AgyDialog } from '@/components/AgySection'
+import { CodexSection, type CodexDialog } from '@/components/CodexSection'
+import { CopilotSection, type CopilotDialog } from '@/components/CopilotSection'
 import { PageHeader } from '@/components/PageHeader'
 import { Button } from '@/components/ui/button'
 import {
@@ -25,6 +27,10 @@ interface Props {
   onSaveCurrent: () => void
   agyDialog: AgyDialog
   onAgyDialog: (d: AgyDialog) => void
+  codexDialog: CodexDialog
+  onCodexDialog: (d: CodexDialog) => void
+  copilotDialog: CopilotDialog
+  onCopilotDialog: (d: CopilotDialog) => void
 }
 
 export function AccountsPage({
@@ -35,11 +41,17 @@ export function AccountsPage({
   onDelete,
   onSaveCurrent,
   agyDialog,
-  onAgyDialog
+  onAgyDialog,
+  codexDialog,
+  onCodexDialog,
+  copilotDialog,
+  onCopilotDialog
 }: Props): React.JSX.Element {
   const t = useT()
   const busy = state.switching
   const agyBusy = state.agyLogin.state === 'waiting' || state.agyLogin.state === 'signed_in'
+  const codexBusy = !state.codexInstalled || state.codexLogin.state === 'waiting'
+  const copilotBusy = !state.copilotInstalled || state.copilotLogin.state === 'waiting'
   return (
     <div className="space-y-6">
       <PageHeader
@@ -73,6 +85,28 @@ export function AccountsPage({
                 onSelect={() => onAgyDialog('save')}
               >
                 <Save /> {t('accounts.saveCurrentAgy')}
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuLabel>{t('accounts.openaiGroup')}</DropdownMenuLabel>
+              <DropdownMenuItem disabled={codexBusy} onSelect={() => onCodexDialog('add')}>
+                <Terminal /> {t('accounts.loginNewCodex')}
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                disabled={codexBusy || state.codexAuthState !== 'unsaved'}
+                onSelect={() => onCodexDialog('save')}
+              >
+                <Save /> {t('accounts.saveCurrentCodex')}
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuLabel>{t('accounts.githubGroup')}</DropdownMenuLabel>
+              <DropdownMenuItem disabled={copilotBusy} onSelect={() => onCopilotDialog('add')}>
+                <Terminal /> {t('accounts.loginNewCopilot')}
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                disabled={copilotBusy || state.copilotAuthState !== 'unsaved'}
+                onSelect={() => onCopilotDialog('save')}
+              >
+                <Save /> {t('accounts.saveCurrentCopilot')}
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
@@ -136,6 +170,10 @@ export function AccountsPage({
       </section>
 
       <AgySection state={state} now={now} dialog={agyDialog} onDialogChange={onAgyDialog} />
+
+      <CodexSection state={state} now={now} dialog={codexDialog} onDialogChange={onCodexDialog} />
+
+      <CopilotSection state={state} now={now} dialog={copilotDialog} onDialogChange={onCopilotDialog} />
     </div>
   )
 }

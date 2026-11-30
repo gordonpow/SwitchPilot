@@ -73,6 +73,8 @@ export interface AutoCompactConfig {
   wait_seconds: number // 5～600
   folders: string[] // 空 = 全部
   clear_screen_after: boolean // 整理後清除畫面
+  save_before_clear: boolean // 清除前請 AI 存 docs/handoff/*.md
+  resume_after_clear: boolean // 清除後請 AI 讀該檔接續
 }
 
 /** setConfig 的部分更新；auto_compact 可只給部分欄位。 */
@@ -126,6 +128,72 @@ export interface AgyLoginView {
   message: string | null
 }
 
+/** Codex 用量檢視（resets_at 為 epoch 秒）。 */
+export interface CodexUsageView {
+  ts: number
+  fiveHour: { usedPercent: number; resetsAt: number | null } | null
+  weekly: { usedPercent: number; resetsAt: number | null } | null
+  limitReached: boolean
+}
+
+export interface CodexAccountView {
+  id: string
+  name: string
+  email: string
+  plan: string | null
+  active: boolean
+  needs_login: boolean
+  usage: CodexUsageView | null
+  error: string | null
+  error_kind: 'auth_expired' | 'active_expired' | 'network' | null
+  /** 用量快取超過 10 分鐘沒更新成功 */
+  stale: boolean
+}
+
+/** 新增 Codex 帳號流程狀態。 */
+export interface CodexLoginView {
+  state: 'idle' | 'waiting' | 'done' | 'failed'
+  message?: string
+}
+
+/** Copilot 用量檢視（resetsAt 為 epoch 秒）。 */
+export interface CopilotUsageView {
+  ts: number
+  plan: string | null
+  sku: string | null
+  premium: {
+    entitlement: number
+    remaining: number
+    usedPercent: number
+    unlimited: boolean
+    overagePermitted: boolean
+  } | null
+  resetsAt: number | null
+  limitReached: boolean
+  error: string | null
+  errorKind: 'auth_expired' | 'forbidden' | 'network' | null
+}
+
+export interface CopilotAccountView {
+  id: string
+  name: string
+  login: string
+  plan: string | null
+  active: boolean
+  needs_login: boolean
+  usage: CopilotUsageView | null
+  /** 用量快取超過 10 分鐘沒更新成功 */
+  stale: boolean
+  error: string | null
+  error_kind: 'auth_expired' | 'forbidden' | 'network' | null
+}
+
+/** 新增 Copilot 帳號流程狀態。 */
+export interface CopilotLoginView {
+  state: 'idle' | 'waiting' | 'done' | 'failed'
+  message?: string
+}
+
 /** 模型分工（與 core/routing 同形）。 */
 export type RoleId =
   | 'requirements'
@@ -137,9 +205,9 @@ export type RoleId =
   | 'docs'
 
 export interface RouteEntry {
-  provider: 'claude' | 'agy'
+  provider: 'claude' | 'agy' | 'codex' | 'copilot'
   model: string
-  /** agy slot id；空或省略代表全部。Claude 項目第一期忽略。 */
+  /** agy／codex／copilot slot id；空或省略代表全部。Claude 項目第一期忽略。 */
   accounts?: string[]
 }
 
@@ -153,6 +221,8 @@ export interface DispatchRunningView {
   id: string
   role: RoleId
   model: string
+  /** 省略時視為 agy（舊資料） */
+  provider?: 'agy' | 'codex' | 'copilot'
   account: string
   cwd: string
   startedAt: number
@@ -162,7 +232,7 @@ export interface DispatchRecentView {
   id: string
   role: RoleId
   status: 'ok' | 'delegate' | 'failed'
-  provider: 'claude' | 'agy' | null
+  provider: 'claude' | 'agy' | 'codex' | 'copilot' | null
   model: string | null
   account: string | null
   startedAt: number
@@ -238,6 +308,27 @@ export interface AppState {
   routing: Routing
   /** 可選的 agy 模型 id（額度快取出現過的＋目前設定中的） */
   agyModels: string[]
+  /** 是否偵測到 Codex CLI */
+  codexInstalled: boolean
+  codexAuthState: 'ok' | 'none' | 'not_chatgpt' | 'broken' | 'unsaved'
+  codexAccounts: CodexAccountView[]
+  codexLogin: CodexLoginView
+  /** 目前使用中的 Codex slot id */
+  codexCurrent: string | null
+  codexQuerying: boolean
+  /** 可選的 Codex 模型 slug（models_cache.json 中 visibility 為 list） */
+  codexModels: string[]
+  /** 是否偵測到 GitHub Copilot CLI */
+  copilotInstalled: boolean
+  copilotVersion: string | null
+  copilotAuthState: 'ok' | 'none' | 'broken' | 'env_override' | 'unsaved'
+  copilotAccounts: CopilotAccountView[]
+  copilotLogin: CopilotLoginView
+  /** 目前使用中的 Copilot slot id */
+  copilotCurrent: string | null
+  copilotQuerying: boolean
+  /** 固定 ['auto'] */
+  copilotModels: string[]
   dispatch: {
     running: DispatchRunningView[]
     recent: DispatchRecentView[]
@@ -287,6 +378,20 @@ export interface Api {
   /** 已偵測到新登入，不等 agy 視窗關閉就結束流程 */
   agyFinishLogin(): Promise<Result>
   agyRefreshQuota(): Promise<Result>
+  codexSaveCurrent(name?: string): Promise<Result>
+  codexSwitch(id: string): Promise<Result>
+  codexRename(id: string, name: string): Promise<Result>
+  codexDelete(id: string): Promise<Result>
+  codexStartLogin(): Promise<Result>
+  codexCancelLogin(): Promise<Result>
+  codexRefreshUsage(): Promise<Result>
+  copilotSaveCurrent(name?: string): Promise<Result>
+  copilotSwitch(id: string): Promise<Result>
+  copilotRename(id: string, name: string): Promise<Result>
+  copilotDelete(id: string): Promise<Result>
+  copilotStartLogin(): Promise<Result>
+  copilotCancelLogin(): Promise<Result>
+  copilotRefreshUsage(): Promise<Result>
   setRouting(r: Routing): Promise<Result>
   checkUpdate(): Promise<Result>
   /** 下載完成（或失敗）才回傳；進度由 state.update.download 推送 */
@@ -326,6 +431,20 @@ export const IPC = {
   agyCancelLogin: 'agy:cancelLogin',
   agyFinishLogin: 'agy:finishLogin',
   agyRefreshQuota: 'agy:refreshQuota',
+  codexSaveCurrent: 'codex:saveCurrent',
+  codexSwitch: 'codex:switch',
+  codexRename: 'codex:rename',
+  codexDelete: 'codex:delete',
+  codexStartLogin: 'codex:startLogin',
+  codexCancelLogin: 'codex:cancelLogin',
+  codexRefreshUsage: 'codex:refreshUsage',
+  copilotSaveCurrent: 'copilot:saveCurrent',
+  copilotSwitch: 'copilot:switch',
+  copilotRename: 'copilot:rename',
+  copilotDelete: 'copilot:delete',
+  copilotStartLogin: 'copilot:startLogin',
+  copilotCancelLogin: 'copilot:cancelLogin',
+  copilotRefreshUsage: 'copilot:refreshUsage',
   setRouting: 'routing:set',
   checkUpdate: 'update:check',
   downloadUpdate: 'update:download',

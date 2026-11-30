@@ -15,6 +15,8 @@ import { Button } from '@/components/ui/button'
 import { Toaster } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { type AgyDialog } from '@/components/AgySection'
+import { type CodexDialog } from '@/components/CodexSection'
+import { type CopilotDialog } from '@/components/CopilotSection'
 import { LoginDialog } from '@/components/LoginDialog'
 import { NameDialog } from '@/components/NameDialog'
 import { NavSidebar } from '@/components/NavSidebar'
@@ -41,6 +43,8 @@ function App(): React.JSX.Element {
   const [renaming, setRenaming] = useState<AccountView | null>(null)
   const [deleting, setDeleting] = useState<AccountView | null>(null)
   const [agyDialog, setAgyDialog] = useState<AgyDialog>(null)
+  const [codexDialog, setCodexDialog] = useState<CodexDialog>(null)
+  const [copilotDialog, setCopilotDialog] = useState<CopilotDialog>(null)
   const [switchTarget, setSwitchTarget] = useState<AccountView | null>(null)
   const [savingCurrent, setSavingCurrent] = useState(false)
 
@@ -82,7 +86,7 @@ function App(): React.JSX.Element {
           <NavSidebar
             page={page}
             onNavigate={setPage}
-            accountCount={state.accounts.length + state.agyAccounts.length}
+            accountCount={state.accounts.length + state.agyAccounts.length + state.codexAccounts.length + state.copilotAccounts.length}
             cliCount={state.clis.length}
             dispatchCount={state.dispatch.running.length}
             routingEnabled={state.config.routing_enabled}
@@ -100,6 +104,10 @@ function App(): React.JSX.Element {
                 onSaveCurrent={() => setSavingCurrent(true)}
                 agyDialog={agyDialog}
                 onAgyDialog={setAgyDialog}
+                codexDialog={codexDialog}
+                onCodexDialog={setCodexDialog}
+                copilotDialog={copilotDialog}
+                onCopilotDialog={setCopilotDialog}
               />
             )}
             {page === 'cli' && <CliPage state={state} />}

@@ -33,6 +33,43 @@ import * as switchplan from '../core/switchplan'
 import * as usage from '../core/usage'
 import * as updater from '../core/updater'
 import * as dispatchlog from '../core/dispatchlog'
+import { codexIdentity, readCodexAuth } from '../core/codexauth'
+import * as codexacc from '../core/codexaccounts'
+import {
+  fetchCodexUsage,
+  isStale as codexIsStale,
+  readCodexUsage,
+  refreshCodexToken,
+  writeCodexUsage
+} from '../core/codexusage'
+import {
+  classifyCodexProc,
+  codexResumeCommand,
+  codexResumeTargets,
+  codexTopLevel,
+  type CodexTop
+} from '../core/codexprocs'
+import { decideCodex, earliestCodexReset, pickNextCodex } from '../core/codexmonitor'
+import * as copilotacc from '../core/copilotaccounts'
+import { currentCopilotUser, readCopilotConfig } from '../core/copilotconfig'
+import { defaultCopilotCredOps, type CopilotCredOps } from '../core/copilotcred'
+import { decideCopilot, earliestCopilotReset, pickNextCopilot } from '../core/copilotmonitor'
+import {
+  copilotExeOf,
+  copilotResumeArgs,
+  copilotResumeLine,
+  copilotSessionOf,
+  copilotShellOf,
+  copilotTabCommand,
+  copilotTopLevel
+} from '../core/copilotprocs'
+import {
+  failedUsage as copilotFailedUsage,
+  fetchCopilotUsage,
+  isStale as copilotIsStale,
+  readCopilotUsage,
+  writeCopilotUsage
+} from '../core/copilotusage'
 import {
   getLanguage,
   resolveLanguage,
@@ -43,6 +80,10 @@ import type {
   AccountView,
   AgyAccountView,
   AgyLoginView,
+  CodexAccountView,
+  CodexLoginView,
+  CopilotAccountView,
+  CopilotLoginView,
   Routing,
   RoutingSetupState,
   UpdateView,
@@ -68,6 +109,19 @@ const LOGIN_TIMEOUT_MS = 300_000
 const PUSH_THROTTLE_MS = 200
 const MAX_EVENTS = 200
 const NODE_CACHE_MS = 60_000
+/** Codex：安裝偵測間隔、登入檢查間隔與逾時、鎖逾時、token 提前更新時間 */
+const CODEX_DETECT_MS = 10 * 60 * 1000
+const CODEX_LOGIN_POLL_MS = 2000
+const CODEX_LOGIN_TIMEOUT_MS = 10 * 60 * 1000
+const CODEX_REFRESH_AHEAD_S = 24 * 3600
+const CODEX_RETRY_PAUSE_S = 30
+/** Copilot：安裝偵測間隔、登入檢查間隔與逾時、自動切換失敗後的暫停、token 讀取重試次數 */
+const COPILOT_DETECT_MS = 10 * 60 * 1000
+const COPILOT_LOGIN_POLL_MS = 2000
+const COPILOT_LOGIN_TIMEOUT_MS = 10 * 60 * 1000
+const COPILOT_RETRY_PAUSE_S = 30
+const COPILOT_TOKEN_RETRIES = 5
+const COPILOT_HOST = 'https://github.com'
 const SCAN_MS = 15_000
 /** 不重啟模式：切換後處理舊帳號 stopfailure 的視窗（秒） */
 const LIVE_WINDOW_S = 30
@@ -114,6 +168,39 @@ interface PendingClear {
   sawBusy: boolean
   ctxAtSend: number | null
   cwd?: string | null
+}
+
+/**
+ * 清除模式「先存工作紀錄再 /clear」待處理紀錄：
+ * saving：已送存檔提示，等該回合 stop 後送 /clear；
+ * resume：已送 /clear，稍候送接續提示（/clear 後 session id 會變，只比對 pid）。
+ */
+interface PendingHandoff {
+  pid: number
+  sid: string
+  file: string
+  where: string
+  stage: 'saving' | 'resume'
+  /** claude 的工作資料夾（紀錄檔相對於此） */
+  cwd: string | null
+  sentAt: number
+  /** 進入 resume 階段的時間 */
+  clearedAt: number
+}
+
+/** 存檔回合最長等候秒數；逾時不清除 */
+const HANDOFF_TIMEOUT_S = 600
+/** /clear 後多久才送接續提示 */
+const RESUME_DELAY_S = 3
+/** /clear 後最長等候 idle 秒數；逾時不送接續提示 */
+const RESUME_TIMEOUT_S = 60
+
+/** docs/handoff/handoff-YYYYMMDD-HHmmss.md（本地時間；相對於 claude 的工作資料夾）。 */
+export function handoffFileName(ms: number): string {
+  const d = new Date(ms)
+  const p = (n: number): string => String(n).padStart(2, '0')
+  const stamp = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
+  return `docs/handoff/handoff-${stamp}.md`
 }
 
 /** 資料夾比對：忽略大小寫、斜線方向與結尾斜線；子資料夾也算。 */
@@ -165,6 +252,35 @@ export interface CliOps {
   injectSubmit(claudePid: number, text: string): Promise<boolean>
   /** 送出 Ctrl+字母到目標 console */
   injectCtrlKey?: (targetPid: number, letter: string) => Promise<boolean>
+  /** 只結束單一程序（不含子程序）；Codex 切換時要保留 daemon，不能用 kill（killTree）。 */
+  killOne?: (pid: number) => Promise<boolean>
+}
+
+/** 只結束單一程序（taskkill 不加 /T）。回傳之後該 pid 是否已不存在。 */
+async function killOnly(pid: number): Promise<boolean> {
+  await new Promise<void>((resolve) => {
+    try {
+      execFile(
+        'taskkill',
+        ['/PID', String(Math.trunc(Number(pid))), '/F'],
+        { windowsHide: true, timeout: 15000 },
+        () => resolve()
+      )
+    } catch {
+      resolve()
+    }
+  })
+  const deadline = Date.now() + 3000
+  while (pidAlive(pid)) {
+    if (Date.now() >= deadline) return false
+    await sleep(100)
+  }
+  return true
+}
+
+/** 是否有 agy 派工執行中（codex、copilot 派工不影響 agy 的換帳號與登入）。 */
+function agyDispatchRunning(): boolean {
+  return dispatchlog.listRunning().some((r) => r.provider === 'agy')
 }
 
 const defaultCliOps = (): CliOps => {
@@ -183,8 +299,168 @@ const defaultCliOps = (): CliOps => {
     kill: fake ? async () => false : killTree,
     inject: fake ? async () => false : (pid, line) => injectLine(pid, line),
     injectSubmit: fake ? async () => false : (pid, text) => injectSubmit(pid, text),
-    injectCtrlKey: fake ? async () => false : (pid, letter) => injectCtrlKey(pid, letter)
+    injectCtrlKey: fake ? async () => false : (pid, letter) => injectCtrlKey(pid, letter),
+    killOne: fake ? async () => false : killOnly
   }
+}
+
+/** 預設的 Codex 偵測：`where codex`，優先取 .exe／.cmd（npm 全域安裝同時會有無副檔名的 shell 腳本）。 */
+function defaultFindCodex(): Promise<string | null> {
+  return new Promise((resolve) => {
+    try {
+      execFile('where', ['codex'], { windowsHide: true, timeout: 10000, encoding: 'utf8' }, (err, out) => {
+        if (err) return resolve(null)
+        const lines = String(out)
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean)
+        resolve(lines.find((l) => /\.(exe|cmd)$/i.test(l)) ?? lines[0] ?? null)
+      })
+    } catch {
+      resolve(null)
+    }
+  })
+}
+
+/** 執行 `<codex> --version`，解析 `codex-cli X.Y.Z`。 */
+function defaultCodexVersion(bin: string | null): Promise<string | null> {
+  return new Promise((resolve) => {
+    if (!bin) return resolve(null)
+    const cmd = /\.cmd$/i.test(bin)
+    try {
+      execFile(
+        cmd ? 'cmd.exe' : bin,
+        cmd ? ['/d', '/s', '/c', `"${bin}" --version`] : ['--version'],
+        { windowsHide: true, timeout: 15000, encoding: 'utf8', windowsVerbatimArguments: cmd },
+        (err, out) => {
+          const m = err ? null : /codex-cli\s+(\d+\.\d+\.\d+\S*)/i.exec(String(out))
+          resolve(m ? m[1] : null)
+        }
+      )
+    } catch {
+      resolve(null)
+    }
+  })
+}
+
+/** 預設的 Codex 登入：直接 spawn `codex login`（不開視窗），CODEX_HOME 指向暫用資料夾。 */
+function defaultLaunchCodexLogin(bin: string | null, home: string): { pid: number } | null {
+  if (!bin) return null
+  try {
+    const env = { ...process.env, CODEX_HOME: home }
+    const opts = { env, windowsHide: true, stdio: 'ignore' as const }
+    const child = /\.cmd$/i.test(bin)
+      ? spawn('cmd.exe', ['/d', '/s', '/c', 'codex', 'login'], opts)
+      : spawn(bin, ['login'], opts)
+    child.on('error', () => {})
+    return child.pid ? { pid: child.pid } : null
+  } catch {
+    return null
+  }
+}
+
+/** 預設的 Codex 新分頁接續：wt 新分頁執行 `codex <args>`；找不到 wt 用 cmd start。 */
+function defaultLaunchCodexResume(args: string[]): void {
+  const local = process.env.LOCALAPPDATA
+  const extra = local ? path.join(local, 'Microsoft', 'WindowsApps') : ''
+  const wt = whichFirst(['wt.exe'], (process.env.PATH ?? '') + (extra ? ';' + extra : ''))
+  const opts = { env: { ...process.env }, detached: true, stdio: 'ignore' as const }
+  const child = wt
+    ? spawn(wt, ['-w', 'new', '--title', 'Codex', 'cmd.exe', '/k', 'codex', ...args], opts)
+    : spawn('cmd.exe', ['/d', '/c', 'start', 'Codex', 'cmd.exe', '/k', 'codex', ...args], opts)
+  child.on('error', () => {})
+  child.unref()
+}
+
+/** 預設的 Copilot 偵測：先找 %LOCALAPPDATA%\GitHubCopilotCLI\copilot.exe，再 `where copilot`（取 .exe／.cmd）。 */
+function defaultFindCopilot(): Promise<string | null> {
+  return new Promise((resolve) => {
+    try {
+      const local = process.env.LOCALAPPDATA
+      if (local) {
+        const exe = path.join(local, 'GitHubCopilotCLI', 'copilot.exe')
+        if (fs.existsSync(exe)) return resolve(exe)
+      }
+      execFile('where', ['copilot'], { windowsHide: true, timeout: 10000, encoding: 'utf8' }, (err, out) => {
+        if (err) return resolve(null)
+        const lines = String(out)
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean)
+        resolve(lines.find((l) => /\.(exe|cmd)$/i.test(l)) ?? null)
+      })
+    } catch {
+      resolve(null)
+    }
+  })
+}
+
+/** 執行 `<copilot> --version`，解析 `GitHub Copilot CLI X.Y.Z.`。 */
+function defaultCopilotVersion(bin: string | null): Promise<string | null> {
+  return new Promise((resolve) => {
+    if (!bin) return resolve(null)
+    const cmd = /\.cmd$/i.test(bin)
+    try {
+      execFile(
+        cmd ? 'cmd.exe' : bin,
+        cmd ? ['/d', '/s', '/c', `"${bin}" --version`] : ['--version'],
+        { windowsHide: true, timeout: 15000, encoding: 'utf8', windowsVerbatimArguments: cmd },
+        (err, out) => {
+          const m = err ? null : /GitHub Copilot CLI\s+(\d+\.\d+\.\d+\S*?)\.?\s/i.exec(String(out) + ' ')
+          resolve(m ? m[1] : null)
+        }
+      )
+    } catch {
+      resolve(null)
+    }
+  })
+}
+
+/** 預設的 Copilot 登入：spawn `copilot login --web-flow`（不開視窗），COPILOT_HOME 指向暫用資料夾，並移除會覆蓋登入的 token 環境變數。 */
+function defaultLaunchCopilotLogin(bin: string | null, home: string): { pid: number } | null {
+  if (!bin) return null
+  try {
+    const env: NodeJS.ProcessEnv = { ...process.env, COPILOT_HOME: home }
+    delete env.COPILOT_GITHUB_TOKEN
+    delete env.GH_TOKEN
+    delete env.GITHUB_TOKEN
+    const opts = { env, windowsHide: true, stdio: 'ignore' as const }
+    const child = /\.cmd$/i.test(bin)
+      ? spawn('cmd.exe', ['/d', '/s', '/c', `"${bin}"`, 'login', '--web-flow'], {
+          ...opts,
+          windowsVerbatimArguments: true
+        })
+      : spawn(bin, ['login', '--web-flow'], opts)
+    child.on('error', () => {})
+    return child.pid ? { pid: child.pid } : null
+  } catch {
+    return null
+  }
+}
+
+/** 預設的 Copilot 新分頁接續：wt 新分頁執行 `cmd /k <exe> ...args`；找不到 wt 用 cmd start。 */
+function defaultLaunchCopilotResume(exe: string, args: string[]): void {
+  const local = process.env.LOCALAPPDATA
+  const extra = local ? path.join(local, 'Microsoft', 'WindowsApps') : ''
+  const wt = whichFirst(['wt.exe'], (process.env.PATH ?? '') + (extra ? ';' + extra : ''))
+  const cmdLine = copilotTabCommand(exe, args)
+  if (!cmdLine) throw new Error('unsafe copilot command')
+  const opts = {
+    env: { ...process.env },
+    detached: true,
+    stdio: 'ignore' as const,
+    windowsVerbatimArguments: true
+  }
+  const child = wt
+    ? spawn(wt, ['-w', 'new', '--title', 'Copilot', 'cmd.exe', '/d', '/s', '/k', cmdLine], opts)
+    : spawn('cmd.exe', ['/d', '/s', '/c', 'start', 'Copilot', 'cmd.exe', '/d', '/s', '/k', cmdLine], opts)
+  child.on('error', () => {})
+  child.unref()
+}
+
+const inertCopilotCred: CopilotCredOps = {
+  read: async () => null,
+  ensure: async () => undefined
 }
 
 /** 預設的 agy 版本查詢：執行 `agy --version` 取第一個 x.y.z，失敗用 1.5.8。 */
@@ -286,6 +562,30 @@ export interface ControllerDeps {
   agyVersion?: () => Promise<string>
   /** agy 額度查詢用的 fetch（main 傳入 net.fetch）。 */
   agyFetch?: FetchLike
+  /** Codex 用量與 token 更新用的 fetch（main 傳入 net.fetch）；沒有就用 fetchImpl。 */
+  codexFetch?: FetchLike
+  /** 尋找 codex 執行檔（預設 where codex；停用輪詢或 SWITCHPILOT_FAKE_CODEX=1 時預設為 null）。 */
+  findCodex?: () => Promise<string | null>
+  /** 取得 codex 版本（`codex-cli X.Y.Z`）。 */
+  codexVersion?: () => Promise<string | null>
+  /** 啟動 `codex login`（CODEX_HOME 指向暫用資料夾）；失敗回傳 null。 */
+  launchCodexLogin?: (codexHomeDir: string) => { pid: number } | null
+  /** 開新分頁執行 `codex <args>`（接續失敗時用）。 */
+  launchCodexResume?: (args: string[]) => void
+  /** Copilot 用量查詢用的 fetch（main 傳入 net.fetch）；沒有就用 fetchImpl。 */
+  copilotFetch?: FetchLike
+  /** 尋找 copilot 執行檔（停用輪詢、SWITCHPILOT_FAKE_COPILOT=1 或測試時預設為 null）。 */
+  findCopilot?: () => Promise<string | null>
+  /** 取得 copilot 版本（`GitHub Copilot CLI X.Y.Z`）。 */
+  copilotVersion?: () => Promise<string | null>
+  /** 啟動 `copilot login --web-flow`（COPILOT_HOME 指向暫用資料夾）；失敗回傳 null。 */
+  launchCopilotLogin?: (bin: string | null, home: string) => { pid: number } | null
+  /** Copilot 認證管理員（讀／補寫 token）；測試注入假的。 */
+  copilotCred?: CopilotCredOps
+  /** 開新分頁執行 `<exe> <args>`（接續失敗時用）。 */
+  launchCopilotResume?: (exe: string, args: string[]) => void
+  /** 登入後等 token 寫入認證管理員的重試間隔（毫秒，預設 1000）。 */
+  copilotTokenRetryMs?: number
   /** 開新分頁執行 agy 讓使用者登入。 */
   launchAgyLogin?: () => void
   /** 套用「開機自動啟動」（main 注入 setLoginItemSettings）；丟例外表示失敗。 */
@@ -395,6 +695,55 @@ export class Controller {
   private agyLoginTimer: NodeJS.Timeout | null = null
   private agyLoginBusy = false
 
+  // ---- Codex ----
+  private codexFetchImpl: FetchLike | undefined
+  private findCodexFn: () => Promise<string | null>
+  private codexVersionFn: () => Promise<string | null>
+  private launchCodexLoginFn: (home: string) => { pid: number } | null
+  private launchCodexResumeFn: (args: string[]) => void
+  private codexPath: string | null = null
+  private codexVer: string | null = null
+  private codexDetectedAt: number | null = null
+  private codexQuerying = false
+  private codexSwitching = false
+  private codexTicking = false
+  private codexPollTimer: NodeJS.Timeout | null = null
+  private codexLoginTimer: NodeJS.Timeout | null = null
+  private codexLoginView: CodexLoginView = { state: 'idle' }
+  private codexLoginCtx: { pid: number; startedMs: number } | null = null
+  private codexLoginBusy = false
+  private codexLastSwitchAt: number | null = null
+  private codexNotifiedKey: string | null = null
+  private codexExhaustKey: string | null = null
+  private codexUnsavedLogged = false
+  private codexRetryAt = 0
+  // ---- Copilot ----
+  private copilotFetchImpl: FetchLike | undefined
+  private findCopilotFn: () => Promise<string | null>
+  private copilotVersionFn: () => Promise<string | null>
+  private launchCopilotLoginFn: (home: string) => { pid: number } | null
+  private launchCopilotResumeFn: (exe: string, args: string[]) => void
+  private copilotCred: CopilotCredOps
+  private copilotTokenRetryMs: number
+  private copilotPath: string | null = null
+  private copilotVer: string | null = null
+  private copilotDetectedAt: number | null = null
+  private copilotQuerying = false
+  private copilotSwitching = false
+  private copilotTicking = false
+  private copilotPollTimer: NodeJS.Timeout | null = null
+  private copilotLoginTimer: NodeJS.Timeout | null = null
+  private copilotLoginView: CopilotLoginView = { state: 'idle' }
+  private copilotLoginCtx: { pid: number; startedMs: number } | null = null
+  private copilotLoginBusy = false
+  private copilotLoginStarting = false
+  private copilotLastSwitchAt: number | null = null
+  private copilotNotifiedKey: string | null = null
+  private copilotExhaustKey: string | null = null
+  private copilotRetryAt = 0
+  /** 最近一次程序表（doScan 與 codexTick 共用，避免每個 tick 另外掃描） */
+  private lastProcs: { at: number; procs: sessions.ProcInfo[] } | null = null
+
   private events: EventItem[] = []
   private watermark: string | null = null
   private switching = false
@@ -417,6 +766,7 @@ export class Controller {
   private lastCompact = new Map<string, number>()
   private compactInFlight = false
   private pendingClear = new Map<string, PendingClear>()
+  private pendingHandoff = new Map<string, PendingHandoff>()
   private clis: CliView[] = []
   private clisScannedAt: number | null = null
   private scanP: Promise<sessions.DetectedCli[]> | null = null
@@ -520,6 +870,22 @@ export class Controller {
           return null
         }
       })
+    this.codexFetchImpl = deps.codexFetch ?? deps.fetchImpl
+    const noCodex = this.pollDisabled || envVar('FAKE_CODEX') === '1' || envVar('TEST') === '1'
+    this.findCodexFn = deps.findCodex ?? (noCodex ? async () => null : defaultFindCodex)
+    this.codexVersionFn = deps.codexVersion ?? (() => defaultCodexVersion(this.codexPath))
+    this.launchCodexLoginFn =
+      deps.launchCodexLogin ?? ((home) => defaultLaunchCodexLogin(this.codexPath, home))
+    this.launchCodexResumeFn = deps.launchCodexResume ?? defaultLaunchCodexResume
+    this.copilotFetchImpl = deps.copilotFetch ?? deps.fetchImpl
+    const noCopilot = this.pollDisabled || envVar('FAKE_COPILOT') === '1' || envVar('TEST') === '1'
+    this.findCopilotFn = deps.findCopilot ?? (noCopilot ? async () => null : defaultFindCopilot)
+    this.copilotVersionFn = deps.copilotVersion ?? (() => defaultCopilotVersion(this.copilotPath))
+    const launchCopilotLogin = deps.launchCopilotLogin ?? defaultLaunchCopilotLogin
+    this.launchCopilotLoginFn = (home) => launchCopilotLogin(this.copilotPath, home)
+    this.launchCopilotResumeFn = deps.launchCopilotResume ?? defaultLaunchCopilotResume
+    this.copilotCred = deps.copilotCred ?? (noCopilot ? inertCopilotCred : defaultCopilotCredOps())
+    this.copilotTokenRetryMs = deps.copilotTokenRetryMs ?? 1000
     this.applyLoginItemFn = deps.applyLoginItem
     this.updateFetch = deps.updateFetch ?? null
     this.appVersion = deps.appVersion ?? '0.0.0'
@@ -602,6 +968,14 @@ export class Controller {
     this.scheduleTick(0)
     if (!this.pollDisabled) this.schedulePoll(1000)
     if (this.scanEnabled) this.scheduleScan(1000)
+    this.clearCodexLoginDir()
+    void this.ensureCodexDetected().then(() => {
+      if (!this.pollDisabled) this.scheduleCodexPoll(2000)
+    })
+    this.clearCopilotLoginDir()
+    void this.ensureCopilotDetected().then(() => {
+      if (!this.pollDisabled) this.scheduleCopilotPoll(2000)
+    })
     void this.restoreAgyLoginBackup().then(() => {
       if (!this.pollDisabled) this.scheduleAgyPoll(3000)
       else void this.refreshAgyCurrent()
@@ -643,12 +1017,18 @@ export class Controller {
       this.scanTimer,
       this.agyPollTimer,
       this.agyLoginTimer,
+      this.codexPollTimer,
+      this.codexLoginTimer,
+      this.copilotPollTimer,
+      this.copilotLoginTimer,
       this.updateTimer
     ]) {
       if (t) clearTimeout(t)
     }
     this.tickTimer = this.pollTimer = this.pushTimer = this.loginTimer = this.scanTimer = null
     this.agyPollTimer = this.agyLoginTimer = this.updateTimer = null
+    this.codexPollTimer = this.codexLoginTimer = null
+    this.copilotPollTimer = this.copilotLoginTimer = null
     // 關閉程式時釋放登入流程持有的鎖（backup 檔保留，下次啟動會還原）
     this.agyLoginCtx?.lock.release()
     this.agyLoginCtx = null
@@ -766,6 +1146,7 @@ export class Controller {
       if (!sid || !cli.interactive || !SAFE_SESSION_RE.test(sid)) continue
       if (!folderMatches(cli.cwd, ac.folders)) continue
       if (lc && !lc.done.has(sid)) continue
+      if (this.pendingHandoff.has(sid)) continue
       const ev = this.sessEv.get(sid)
       if (!ev || ev.lastKind !== 'stop') continue
       if (!(nowSec - ev.lastStopTs >= ac.wait_seconds) || ev.lastEventTs !== ev.lastStopTs) continue
@@ -811,6 +1192,26 @@ export class Controller {
     try {
       // 先設定並寫檔再送出，避免失敗或重啟後每個 tick 重試
       this.setLastCompact(sid, nowSec)
+      if (cmd === '/clear' && ac.save_before_clear) {
+        // 先請 AI 存工作紀錄；回合結束後由 processPendingHandoff 送 /clear
+        const file = handoffFileName(this.now())
+        if (await this.cli.injectSubmit(cli.claudePid, t('compact.handoffPrompt', { file }))) {
+          this.pendingHandoff.set(sid, {
+            pid: cli.claudePid,
+            sid,
+            file,
+            where,
+            stage: 'saving',
+            cwd: cli.cwd ?? null,
+            sentAt: nowSec,
+            clearedAt: 0
+          })
+          this.log('info', t('log.handoffRequested', { where, file }))
+        } else {
+          this.log('warn', t('log.cmdFailed', { cmd, where }))
+        }
+        return
+      }
       if (await this.cli.injectSubmit(cli.claudePid, cmd)) {
         this.log('info', t('log.cmdRan', { where, cmd, pct }))
         if (cmd === '/compact' && ac.clear_screen_after) {
@@ -835,6 +1236,151 @@ export class Controller {
       this.log('warn', t('log.cmdFailed', { cmd, where })) // 錯誤內容可能含命令列，不記錄
     } finally {
       this.compactInFlight = false
+    }
+  }
+
+  /**
+   * 清除模式先存紀錄：saving 階段等存檔回合結束（sentAt 之後的 stop 且 sessions 檔 idle）才送 /clear；
+   * 期間有新輸入、回合失敗、逾時或程序結束就放棄，不清除。resume 階段在 /clear 後送接續提示。
+   */
+  private async processPendingHandoff(nowSec: number): Promise<void> {
+    if (this.pendingHandoff.size === 0 || this.disposed) return
+    let sessionsList: sessions.ClaudeSessionRec[] | null = null
+    const getSessions = (): sessions.ClaudeSessionRec[] => {
+      if (sessionsList === null) {
+        try {
+          sessionsList = this.readSessionsFn()
+        } catch {
+          sessionsList = []
+        }
+      }
+      return sessionsList
+    }
+    const lc = this.liveContinue
+    const abort = (
+      key: string,
+      item: PendingHandoff,
+      reason:
+        | 'log.handoffReasonPrompt'
+        | 'log.handoffReasonFailure'
+        | 'log.handoffReasonTimeout'
+        | 'log.handoffReasonGone'
+        | 'log.handoffReasonSettings'
+        | 'log.handoffReasonNoFile'
+        | 'log.handoffReasonSession'
+    ): void => {
+      this.pendingHandoff.delete(key)
+      this.log('warn', t('log.handoffAborted', { where: item.where, reason: t(reason) }))
+    }
+
+    for (const [key, item] of Array.from(this.pendingHandoff.entries())) {
+      if (this.compactInFlight) return
+      if (!this.alive(item.pid)) {
+        if (item.stage === 'saving') abort(key, item, 'log.handoffReasonGone')
+        else this.pendingHandoff.delete(key)
+        continue
+      }
+
+      if (item.stage === 'saving') {
+        const ac = this.cfg.auto_compact
+        if (!ac.enabled || ac.action !== 'clear' || !ac.save_before_clear) {
+          abort(key, item, 'log.handoffReasonSettings')
+          continue
+        }
+        const ev = this.sessEv.get(item.sid)
+        if (ev && ev.lastPromptTs > item.sentAt + COMPACT_IGNORE_S) {
+          abort(key, item, 'log.handoffReasonPrompt')
+          continue
+        }
+        if (ev && ev.lastStopFailureTs > item.sentAt) {
+          abort(key, item, 'log.handoffReasonFailure')
+          continue
+        }
+        if (nowSec - item.sentAt > HANDOFF_TIMEOUT_S) {
+          abort(key, item, 'log.handoffReasonTimeout')
+          continue
+        }
+        if (!ev || ev.lastKind !== 'stop' || !(ev.lastStopTs > item.sentAt)) continue
+        const byPid = getSessions().find((s) => s.pid === item.pid)
+        if (!byPid) {
+          abort(key, item, 'log.handoffReasonGone')
+          continue
+        }
+        if (byPid.sessionId !== item.sid) {
+          abort(key, item, 'log.handoffReasonSession')
+          continue
+        }
+        const rec = byPid
+        if (rec.status !== 'idle') continue
+        if (lc && !lc.done.has(item.sid)) continue
+        // 確認紀錄檔真的寫出來了才清除；AI 沒寫（權限被拒、回覆做不到）就不清除
+        const cwd = rec.cwd || item.cwd
+        let exists = false
+        try {
+          exists = !!cwd && fs.statSync(path.resolve(cwd, item.file)).isFile()
+        } catch {
+          exists = false
+        }
+        if (!exists) {
+          abort(key, item, 'log.handoffReasonNoFile')
+          continue
+        }
+        this.compactInFlight = true
+        try {
+          if (await this.cli.injectSubmit(item.pid, '/clear')) {
+            this.log('info', t('log.handoffCleared', { where: item.where, file: item.file }))
+            if (this.cfg.auto_compact.resume_after_clear) {
+              item.stage = 'resume'
+              item.clearedAt = nowSec
+            } else {
+              this.pendingHandoff.delete(key)
+            }
+          } else {
+            this.pendingHandoff.delete(key)
+            this.log('warn', t('log.cmdFailed', { cmd: '/clear', where: item.where }))
+          }
+        } catch {
+          this.pendingHandoff.delete(key)
+          this.log('warn', t('log.cmdFailed', { cmd: '/clear', where: item.where }))
+        } finally {
+          this.compactInFlight = false
+        }
+        continue
+      }
+
+      // resume：/clear 後 session id 會變，以 pid 比對且須已換成新的 session id
+      if (nowSec - item.clearedAt > RESUME_TIMEOUT_S) {
+        this.pendingHandoff.delete(key)
+        this.log('warn', t('log.resumeSkipped', { where: item.where }))
+        continue
+      }
+      if (nowSec - item.clearedAt < RESUME_DELAY_S) continue
+      const rec = getSessions().find((s) => s.pid === item.pid)
+      if (!rec || rec.sessionId === item.sid || rec.status !== 'idle') continue
+      // 使用者已在新 session 自己輸入 → 不再送接續提示
+      const nev = this.sessEv.get(rec.sessionId)
+      if (nev && nev.lastPromptTs > item.clearedAt) {
+        this.pendingHandoff.delete(key)
+        continue
+      }
+      if (lc) continue
+      this.compactInFlight = true
+      try {
+        const prompt = t('compact.resumePrompt', { file: item.file })
+        if (await this.cli.injectSubmit(item.pid, prompt)) {
+          this.log('info', t('log.resumeSent', { where: item.where, file: item.file }))
+          // 接續提示會產生新 session 的 prompt 事件；記錄整理時間，避免立刻又被判定要整理
+          if (SAFE_SESSION_RE.test(rec.sessionId)) this.setLastCompact(rec.sessionId, nowSec)
+        } else {
+          this.log('warn', t('log.resumeSkipped', { where: item.where }))
+        }
+      } catch {
+        // 不記錄錯誤內容（可能含命令列）
+        this.log('warn', t('log.resumeSkipped', { where: item.where }))
+      } finally {
+        this.compactInFlight = false
+        this.pendingHandoff.delete(key)
+      }
     }
   }
 
@@ -1022,6 +1568,7 @@ export class Controller {
       } catch {
         /* 忽略 */
       }
+      this.lastProcs = { at: this.now(), procs }
       found = sessions.detect(procs, usage.allPidmaps(), this.turns, runs, this.readSessionsFn())
       this.lastScan = found
       this.clis = this.buildClis(found)
@@ -1058,6 +1605,13 @@ export class Controller {
 
   // ---------- tick ----------
   async tick(): Promise<void> {
+    await this.claudeTick()
+    // Codex 與 Claude 的 tick 互不影響：各自 try/catch、各自的重入旗標
+    await this.codexTick()
+    await this.copilotTick()
+  }
+
+  private async claudeTick(): Promise<void> {
     if (this.switching || this.ticking || this.disposed) return
     this.ticking = true
     try {
@@ -1085,6 +1639,7 @@ export class Controller {
     }
     await this.handleResume(nowSec)
     await this.handleLiveFailures(nowSec, r.events as unknown as EventRecord[])
+    await this.processPendingHandoff(nowSec)
     await this.maybeCompact(nowSec)
     await this.processPendingClear(nowSec)
     const auto = !!this.cfg.auto_switch
@@ -2136,6 +2691,1361 @@ export class Controller {
     })
   }
 
+  // ---------- Codex 帳號 ----------
+  private codexLock(): FileLock | null {
+    return acquireFileLock(paths.codexLockFile(), { staleMs: codexacc.CODEX_LOCK_STALE_MS })
+  }
+
+  private clearCodexLoginDir(): void {
+    try {
+      fs.rmSync(paths.codexLoginDir(), { recursive: true, force: true })
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  /** 偵測 codex 安裝與版本（結果快取，每 10 分鐘重新偵測；force 時立即重測）。 */
+  async ensureCodexDetected(force = false): Promise<void> {
+    const n = this.now()
+    if (!force && this.codexDetectedAt !== null && n - this.codexDetectedAt < CODEX_DETECT_MS) return
+    this.codexDetectedAt = n
+    try {
+      this.codexPath = await this.findCodexFn()
+      this.codexVer = this.codexPath ? await this.codexVersionFn() : null
+    } catch {
+      this.codexPath = null
+      this.codexVer = null
+    }
+    this.requestPush()
+  }
+
+  private scheduleCodexPoll(delay: number): void {
+    if (this.disposed) return
+    this.codexPollTimer = setTimeout(() => {
+      void this.codexPollOnce().finally(() =>
+        this.scheduleCodexPoll(Math.max(30, Number(this.cfg.usage_poll_seconds) || 120) * 1000)
+      )
+    }, delay)
+  }
+
+  /** 讀取 slot 的最新 auth 並嘗試 refresh（呼叫端須持有 codex.lock）。回傳 refresh 後的 auth。 */
+  private async refreshCodexSlot(id: string): Promise<void> {
+    const slot = codexacc.readCodexSlot(id)
+    if (!slot || slot.needs_login) return
+    const fetchImpl = this.codexFetchImpl ?? (globalThis.fetch as FetchLike)
+    const r = await refreshCodexToken(slot.auth, fetchImpl)
+    if (r.ok) {
+      try {
+        codexacc.writeCodexSlotTokens(id, r.tokens, new Date(this.now()).toISOString())
+      } catch {
+        this.log('error', t('log.codexRefreshWriteFailed', { name: slot.name }))
+        try {
+          codexacc.setCodexNeedsLogin(id, true)
+        } catch {
+          /* 忽略 */
+        }
+      }
+    } else if (r.kind === 'invalid') {
+      codexacc.setCodexNeedsLogin(id, true)
+    }
+    // transient：不動，下輪再試
+  }
+
+  /**
+   * 查詢所有 Codex 帳號的用量一次。整段持有 codex.lock（refresh 必須與 switcher-run 互斥）。
+   * 未安裝、正在查詢、取不到鎖時回傳 false。
+   */
+  async codexPollOnce(): Promise<boolean> {
+    if (this.codexQuerying || this.disposed) return false
+    await this.ensureCodexDetected()
+    if (!this.codexPath) return false
+    const lock = this.codexLock()
+    if (!lock) return false
+    this.codexQuerying = true
+    this.requestPush()
+    try {
+      try {
+        codexacc.syncCurrentCodexBack()
+      } catch {
+        /* 壞掉的 auth.json 由畫面顯示，這裡不處理 */
+      }
+      const fetchImpl = this.codexFetchImpl ?? (globalThis.fetch as FetchLike)
+      const version = this.codexVer ?? '0.0.0'
+      let curId: string | null = null
+      try {
+        curId = codexacc.currentCodexSlotId()
+      } catch {
+        curId = null
+      }
+      const pollStart = this.now()
+      for (const s0 of codexacc.listCodexSlots()) {
+        if (this.now() - pollStart > codexacc.CODEX_POLL_MAX_MS) {
+          this.log('warn', t('err.codexUsageFailed', { detail: 'timeout' }))
+          break
+        }
+        try {
+          const active = s0.id === curId
+          if (!active) {
+            const exp = codexIdentity(s0.auth)?.access_exp ?? null
+            if (exp !== null && exp - this.nowSec() < CODEX_REFRESH_AHEAD_S) {
+              await this.refreshCodexSlot(s0.id)
+            }
+          }
+          const authOf = (): import('../core/codexauth').CodexAuth => {
+            if (active) {
+              try {
+                const a = readCodexAuth()
+                if (a) return a
+              } catch {
+                /* 用 slot 內的 */
+              }
+            }
+            return (codexacc.readCodexSlot(s0.id) ?? s0).auth
+          }
+          const prev = readCodexUsage(s0.id)
+          let u = await fetchCodexUsage(authOf(), version, fetchImpl, prev, active, this.nowSec())
+          if (!active && u.error_kind === 'auth_expired') {
+            await this.refreshCodexSlot(s0.id)
+            u = await fetchCodexUsage(authOf(), version, fetchImpl, prev, active, this.nowSec())
+          }
+          writeCodexUsage(s0.id, u)
+        } catch (e) {
+          this.log('warn', t('err.codexUsageFailed', { detail: errMsg(e) }))
+        }
+      }
+      return true
+    } catch (e) {
+      this.log('error', t('err.codexUsageFailed', { detail: errMsg(e) }))
+      return true
+    } finally {
+      this.codexQuerying = false
+      lock.release()
+      this.requestPush()
+    }
+  }
+
+  codexRefreshUsage(): Promise<Result> {
+    return this.guard(async () => {
+      await this.ensureCodexDetected()
+      if (!this.codexPath) return fail(t('err.codexNotInstalled'), 'INVALID')
+      if (this.codexQuerying) return fail(t('err.codexBusy'), 'BUSY')
+      const ran = await this.codexPollOnce()
+      return ran ? ok : fail(t('err.codexBusy'), 'BUSY')
+    })
+  }
+
+  /** 持有 codex.lock 執行一個手動操作；取不到鎖回 BUSY。 */
+  private async withCodexLock(fn: () => Promise<Result> | Result): Promise<Result> {
+    const lock = this.codexLock()
+    if (!lock) return fail(t('err.codexBusy'), 'BUSY')
+    try {
+      return await fn()
+    } finally {
+      lock.release()
+    }
+  }
+
+  private afterCodexChange(): void {
+    this.requestPush()
+    if (!this.pollDisabled && this.codexPath) void this.codexPollOnce()
+  }
+
+  codexSaveCurrent(name?: string): Promise<Result> {
+    return this.guard(() =>
+      this.withCodexLock(() => {
+        const slot = codexacc.saveCurrentCodex(name ? String(name) : undefined)
+        this.codexUnsavedLogged = false
+        this.log('info', t('log.codexLoginSaved', { name: slot.name, email: slot.email }))
+        this.afterCodexChange()
+        return ok
+      })
+    )
+  }
+
+  codexRename(id: string, name: string): Promise<Result> {
+    return this.guard(() =>
+      this.withCodexLock(() => {
+        codexacc.renameCodex(id, String(name ?? ''))
+        return ok
+      })
+    )
+  }
+
+  codexDelete(id: string): Promise<Result> {
+    return this.guard(() =>
+      this.withCodexLock(() => {
+        const slot = codexacc.listCodexSlots().find((s) => s.id === id)
+        if (!slot) return fail(t('err.codexAccountNotFound'), 'INVALID')
+        let cur: string | null = null
+        try {
+          cur = codexacc.currentCodexSlotId()
+        } catch {
+          cur = null
+        }
+        if (cur === id) return fail(t('err.codexDeleteActive'), 'INVALID')
+        codexacc.deleteCodex(id)
+        try {
+          fs.rmSync(path.join(paths.codexUsageDir(), `${id}.json`), { force: true })
+        } catch {
+          /* 忽略 */
+        }
+        this.requestPush()
+        return ok
+      })
+    )
+  }
+
+  codexSwitch(id: string): Promise<Result> {
+    return this.guard(() =>
+      this.switchCodexAccount(id, { auto: false, continue: false, reason: t('codex.reasonManual') })
+    )
+  }
+
+  /** 最近一次程序表；超過 15 秒才重新掃描。 */
+  private async codexProcs(): Promise<sessions.ProcInfo[]> {
+    const n = this.now()
+    if (this.lastProcs && n - this.lastProcs.at < SCAN_MS) return this.lastProcs.procs
+    const procs = await this.cli.listProcesses()
+    this.lastProcs = { at: n, procs }
+    return procs
+  }
+
+  /** 從 top 往下收集「非 daemon」後代，依子到父的順序（daemon 與其後代排除）。 */
+  private codexKillOrder(top: sessions.ProcInfo, procs: sessions.ProcInfo[]): number[] {
+    const kids = new Map<number, sessions.ProcInfo[]>()
+    for (const p of procs) {
+      const l = kids.get(p.ppid) ?? []
+      l.push(p)
+      kids.set(p.ppid, l)
+    }
+    const order: number[] = []
+    const seen = new Set<number>()
+    const walk = (p: sessions.ProcInfo): void => {
+      if (seen.has(p.pid)) return
+      seen.add(p.pid)
+      if (classifyCodexProc(p, paths.codexHome(), paths.codexLoginDir()) === 'daemon') return
+      for (const c of kids.get(p.pid) ?? []) walk(c)
+      order.push(p.pid)
+    }
+    walk(top)
+    return order
+  }
+
+  private async waitCodexGone(pids: number[]): Promise<boolean> {
+    const deadline = Date.now() + this.waitMaxMs
+    for (;;) {
+      if (pids.every((p) => !this.alive(p))) return true
+      if (Date.now() >= deadline) return false
+      await sleep(this.waitIntervalMs)
+    }
+  }
+
+  /**
+   * 切換 Codex 帳號（手動與自動共用）。持有 codex.lock 期間：sync back、結束互動式 codex、
+   * 處理 daemon、寫 auth.json；放鎖後才接續（注入 codex resume）。
+   */
+  private async switchCodexAccount(
+    id: string,
+    o: { auto: boolean; continue: boolean; reason: string }
+  ): Promise<Result> {
+    if (this.codexSwitching) return fail(t('err.codexBusy'), 'BUSY')
+    await this.ensureCodexDetected()
+    if (!this.codexPath) return fail(t('err.codexNotInstalled'), 'INVALID')
+    const target = codexacc.listCodexSlots().find((s) => s.id === id)
+    if (!target) return fail(t('err.codexAccountNotFound'), 'INVALID')
+    if (dispatchlog.listRunning().some((r) => r.provider === 'codex')) {
+      return fail(t('err.codexDispatchRunning'), 'BUSY')
+    }
+    const lock = this.codexLock()
+    if (!lock) return fail(t('err.codexBusy'), 'BUSY')
+    // 取得鎖之後再檢查一次（派工可能在第一次檢查與取鎖之間登記）
+    dispatchlog.pruneDeadRunning()
+    if (dispatchlog.listRunning().some((r) => r.provider === 'codex')) {
+      lock.release()
+      return fail(t('err.codexDispatchRunning'), 'BUSY')
+    }
+    let released = false
+    const release = (): void => {
+      if (!released) {
+        released = true
+        lock.release()
+      }
+    }
+    this.codexSwitching = true
+    try {
+      let resume: ReturnType<typeof codexResumeTargets> = { targets: [], orphans: 0 }
+      let fromName = t('tray.unsaved')
+      let procs: sessions.ProcInfo[] = []
+      let switchErr: string | null = null
+      try {
+        if (codexacc.isUnsavedCodexLogin()) return fail(t('err.codexUnsavedLogin'), 'INVALID')
+        const curId = codexacc.currentCodexSlotId()
+        if (curId === id) return fail(t('err.alreadyActive'), 'INVALID')
+        codexacc.syncCurrentCodexBack()
+        fromName = codexacc.listCodexSlots().find((s) => s.id === curId)?.name ?? fromName
+
+        procs = await this.cli.listProcesses()
+        this.lastProcs = { at: this.now(), procs }
+        const tops: CodexTop[] = codexTopLevel(procs, paths.codexHome(), paths.codexLoginDir())
+        const byPid = new Map(procs.map((p) => [p.pid, p]))
+        const interactive = tops.filter((x) => x.kind === 'interactive')
+        const hasNonInteractive = tops.some((x) => x.kind === 'noninteractive')
+        const daemons = tops.filter((x) => x.kind === 'daemon')
+        const killOne = this.cli.killOne ?? this.cli.kill
+
+        if (interactive.length) {
+          resume = codexResumeTargets(tops, byPid)
+          for (const top of interactive) {
+            for (const pid of this.codexKillOrder(top.proc, procs)) {
+              try {
+                await killOne(pid)
+              } catch {
+                /* 以存活檢查為準 */
+              }
+            }
+          }
+          if (!(await this.waitCodexGone(interactive.map((x) => x.proc.pid)))) {
+            this.log('warn', t('log.codexSwitchAborted'))
+            return fail(t('log.codexSwitchAborted'), 'BUSY')
+          }
+        }
+        if (daemons.length) {
+          if (!hasNonInteractive) {
+            for (const d of daemons) {
+              try {
+                await this.cli.kill(d.proc.pid)
+              } catch {
+                /* 忽略 */
+              }
+            }
+            await this.waitCodexGone(daemons.map((d) => d.proc.pid))
+          } else {
+            this.log('info', t('log.codexDaemonKept'))
+          }
+        }
+        try {
+          codexacc.switchCodexFile(id)
+        } catch (e) {
+          switchErr = errMsg(e)
+        }
+      } finally {
+        release()
+      }
+
+      if (switchErr !== null) {
+        // 互動式 codex 可能已被結束：仍接續原帳號的 session，不讓使用者丟失工作
+        this.log('error', switchErr)
+        await this.resumeCodex(resume, o.continue)
+        this.afterCodexChange()
+        return fail(switchErr)
+      }
+
+      this.codexLastSwitchAt = Math.floor(this.nowSec())
+      this.codexExhaustKey = null
+      this.codexNotifiedKey = null
+      if (o.auto) {
+        this.log('info', t('log.codexAutoSwitched', { from: fromName, to: target.name, reason: o.reason }))
+        this.notify(
+          t('notify.codexAutoSwitchedTitle'),
+          t('notify.codexAutoSwitchedBody', { from: fromName, to: target.name, reason: o.reason })
+        )
+      } else {
+        this.log('info', t('log.codexSwitched', { from: fromName, to: target.name }))
+      }
+      await this.resumeCodex(resume, o.continue)
+      this.afterCodexChange()
+      return ok
+    } finally {
+      this.codexSwitching = false
+      release()
+    }
+  }
+
+  /** 切換後接續被結束的互動式 codex：優先注入原 shell，失敗或找不到 shell 開新分頁（picker）。 */
+  private async resumeCodex(
+    r: { targets: ReturnType<typeof codexResumeTargets>['targets']; orphans: number },
+    withPrompt: boolean
+  ): Promise<void> {
+    const prompt = withPrompt && String(this.cfg.continue_prompt ?? '') ? String(this.cfg.continue_prompt) : null
+    let manual = r.orphans
+    let tabs = r.orphans
+    for (const tg of r.targets) {
+      if (!tg.useLast) manual++
+      const where = t('common.where', { cwd: t('common.unknownFolder'), pid: tg.shell.pid })
+      let line = sessions.shellLine(tg.kind as 'cmd' | 'powershell', codexResumeCommand(tg.useLast, prompt).slice(1))
+      if (!line && prompt) line = sessions.shellLine(tg.kind as 'cmd' | 'powershell', codexResumeCommand(tg.useLast, null).slice(1))
+      let okInject = false
+      if (line && this.alive(tg.shell.pid)) {
+        await sleep(this.injectDelayMs)
+        try {
+          okInject = await this.cli.inject(tg.shell.pid, 'codex' + line.slice('claude'.length))
+        } catch {
+          okInject = false
+        }
+      }
+      if (okInject) this.log('info', t('log.codexResumedInPlace', { where }))
+      else {
+        this.log('warn', t('log.codexResumeFailed', { where }))
+        if (tg.useLast) manual++
+        tabs++
+      }
+    }
+    for (let i = 0; i < tabs; i++) {
+      try {
+        this.launchCodexResumeFn(['resume'])
+        this.log('info', t('log.codexResumedNewWindow', { where: 'codex resume' }))
+      } catch {
+        /* 開不了分頁就只通知 */
+      }
+    }
+    if (manual > 0) {
+      this.notify(t('notify.codexResumeManualTitle'), t('notify.codexResumeManualBody', { count: manual }))
+    }
+  }
+
+  /** Codex 自動切換判斷（掛在 tick() 外層；自己的 try/catch 與重入旗標）。 */
+  async codexTick(): Promise<void> {
+    if (this.codexTicking || this.codexSwitching || this.disposed) return
+    this.codexTicking = true
+    try {
+      await this.codexTickInner()
+    } catch (e) {
+      this.log('error', t('log.pollFailed', { error: errMsg(e) }))
+    } finally {
+      this.codexTicking = false
+    }
+  }
+
+  private async codexTickInner(): Promise<void> {
+    if (!this.codexPath || !this.cfg.auto_switch) return
+    const nowSec = this.nowSec()
+    if (nowSec < this.codexRetryAt) return
+    if (codexacc.isUnsavedCodexLogin()) {
+      if (!this.codexUnsavedLogged) {
+        this.codexUnsavedLogged = true
+        this.log('info', t('log.codexUnsavedSkip'))
+      }
+      return
+    }
+    this.codexUnsavedLogged = false
+    const curId = codexacc.currentCodexSlotId()
+    if (!curId) return
+    const th = thresholdsFromConfig(this.cfg)
+    const procs = await this.codexProcs()
+    const tops = codexTopLevel(procs, paths.codexHome(), paths.codexLoginDir())
+    const d = decideCodex({
+      usage: readCodexUsage(curId),
+      thresholds: th,
+      hasInteractive: tops.some((x) => x.kind === 'interactive'),
+      autoSwitch: !!this.cfg.auto_switch,
+      lastSwitchAt: this.codexLastSwitchAt,
+      notifiedKey: this.codexNotifiedKey,
+      now: nowSec
+    })
+    if (d.action === 'none') return
+    const slots = codexacc.listCodexSlots()
+    if (d.action === 'notify') {
+      this.codexNotifiedKey = d.key
+      const name = slots.find((s) => s.id === curId)?.name ?? ''
+      this.notify(t('notify.codexThresholdTitle'), t('notify.codexThresholdBody', { name }))
+      return
+    }
+    const next = pickNextCodex(slots, readCodexUsage, th, nowSec, curId)
+    if (!next) {
+      const reset = earliestCodexReset(slots, readCodexUsage, th, nowSec)
+      const key = String(reset ?? 'none')
+      if (key !== this.codexExhaustKey) {
+        this.codexExhaustKey = key
+        this.notify(
+          t('notify.codexAllExhaustedTitle'),
+          t('notify.codexAllExhaustedBody', { time: reset ? fmtTs(reset) : '-' })
+        )
+      }
+      return
+    }
+    const reason = d.reason === 'limit' ? t('codex.reasonLimit') : t('codex.reasonThreshold')
+    let res: Result
+    try {
+      res = await this.switchCodexAccount(next.id, { auto: true, continue: d.continue, reason })
+    } catch (e) {
+      res = fail(errMsg(e))
+    }
+    if (!res.ok) {
+      this.codexRetryAt = nowSec + CODEX_RETRY_PAUSE_S
+      this.log('warn', res.error)
+    }
+  }
+
+  // ---- 新增 Codex 帳號流程 ----
+  private setCodexLogin(v: CodexLoginView): void {
+    this.codexLoginView = v
+    this.requestPush()
+  }
+
+  codexStartLogin(): Promise<Result> {
+    return this.guard(async () => {
+      if (this.codexLoginCtx) return fail(t('err.codexLoginInProgress'), 'BUSY')
+      await this.ensureCodexDetected()
+      if (!this.codexPath) return fail(t('err.codexNotInstalled'), 'INVALID')
+      this.clearCodexLoginDir()
+      fs.mkdirSync(paths.codexLoginDir(), { recursive: true })
+      const h = this.launchCodexLoginFn(paths.codexLoginDir())
+      if (!h) {
+        this.clearCodexLoginDir()
+        return fail(t('err.codexLoginFailed'))
+      }
+      this.codexLoginCtx = { pid: h.pid, startedMs: this.now() }
+      this.setCodexLogin({ state: 'waiting' })
+      this.scheduleCodexLoginPoll()
+      return ok
+    })
+  }
+
+  private scheduleCodexLoginPoll(): void {
+    if (this.codexLoginTimer) clearTimeout(this.codexLoginTimer)
+    if (this.disposed) return
+    this.codexLoginTimer = setTimeout(() => {
+      void this.codexLoginTick().then(() => {
+        if (this.codexLoginCtx) this.scheduleCodexLoginPoll()
+      })
+    }, CODEX_LOGIN_POLL_MS)
+  }
+
+  /** 結束登入流程：結束子程序樹與 login/ 下的 codex 程序，清空 login/。 */
+  private async endCodexLogin(view: CodexLoginView): Promise<void> {
+    const ctx = this.codexLoginCtx
+    this.codexLoginCtx = null
+    if (this.codexLoginTimer) clearTimeout(this.codexLoginTimer)
+    this.codexLoginTimer = null
+    if (ctx) {
+      if (this.alive(ctx.pid)) {
+        try {
+          await this.cli.kill(ctx.pid)
+        } catch {
+          /* 忽略 */
+        }
+      }
+      try {
+        // 只殺實際位於 login 資料夾下的程序，不誤殺使用者在別處執行的 codex login
+        const loginDir = paths.codexLoginDir().toLowerCase()
+        const normDir = loginDir.replace(/\\/g, '/')
+        for (const p of await this.cli.listProcesses()) {
+          if (p.pid === ctx.pid) continue
+          // cmdline 含執行檔路徑與參數，涵蓋「執行檔在 login 下」與「CODEX_HOME 參數在 login 下」
+          const inDir = String(p.cmdline ?? '').toLowerCase().replace(/\\/g, '/').includes(normDir)
+          if (inDir) await this.cli.kill(p.pid)
+        }
+      } catch {
+        /* 忽略 */
+      }
+    }
+    this.clearCodexLoginDir()
+    this.setCodexLogin(view)
+  }
+
+  codexCancelLogin(): Promise<Result> {
+    return this.guard(async () => {
+      // 流程已結束（done／failed）時，「關閉」只把狀態清回 idle
+      if (!this.codexLoginCtx) {
+        if (this.codexLoginView.state !== 'idle') this.setCodexLogin({ state: 'idle' })
+        return ok
+      }
+      await this.endCodexLogin({ state: 'idle' })
+      return ok
+    })
+  }
+
+  /** 登入流程檢查一次（每 2 秒；測試可直接呼叫）。 */
+  async codexLoginTick(): Promise<void> {
+    const ctx = this.codexLoginCtx
+    if (!ctx || this.codexLoginBusy) return
+    this.codexLoginBusy = true
+    try {
+      if (this.now() - ctx.startedMs > CODEX_LOGIN_TIMEOUT_MS) {
+        await this.endCodexLogin({ state: 'failed', message: t('err.codexLoginTimeout') })
+        return
+      }
+      const file = path.join(paths.codexLoginDir(), 'auth.json')
+      const readAuth = (): Record<string, unknown> | null => {
+        if (!fs.existsSync(file)) return null
+        try {
+          const j = JSON.parse(fs.readFileSync(file, 'utf-8')) as unknown
+          return isObj(j) ? j : null
+        } catch {
+          return null // 可能還在寫入，下次再試
+        }
+      }
+      let auth = readAuth()
+      if (!auth && !this.alive(ctx.pid)) auth = readAuth() // 子程序結束前最後一次寫入
+      if (auth) {
+        if (!codexIdentity(auth)) {
+          await this.endCodexLogin({ state: 'failed', message: t('err.codexLoginFailed') })
+          return
+        }
+        const lock = this.codexLock()
+        if (!lock) return // 下次再試
+        let slot: codexacc.CodexSlot
+        try {
+          slot = codexacc.saveCodexAuthAsSlot(auth as import('../core/codexauth').CodexAuth)
+        } catch (e) {
+          lock.release()
+          await this.endCodexLogin({ state: 'failed', message: errMsg(e) })
+          return
+        }
+        lock.release()
+        this.log('info', t('log.codexLoginSaved', { name: slot.name, email: slot.email }))
+        await this.endCodexLogin({
+          state: 'done',
+          message: t('log.codexLoginSaved', { name: slot.name, email: slot.email })
+        })
+        this.afterCodexChange()
+        return
+      }
+      if (!this.alive(ctx.pid)) {
+        await this.endCodexLogin({ state: 'failed', message: t('err.codexLoginFailed') })
+      }
+    } finally {
+      this.codexLoginBusy = false
+    }
+  }
+
+  private buildCodexState(): Pick<
+    AppState,
+    | 'codexInstalled'
+    | 'codexAuthState'
+    | 'codexAccounts'
+    | 'codexLogin'
+    | 'codexCurrent'
+    | 'codexQuerying'
+    | 'codexModels'
+  > {
+    const nowSec = this.nowSec()
+    let cur: string | null = null
+    let authState: AppState['codexAuthState'] = 'none'
+    try {
+      const a = readCodexAuth()
+      if (!a) authState = 'none'
+      else if (a.auth_mode !== 'chatgpt') authState = 'not_chatgpt'
+      else if (codexacc.isUnsavedCodexLogin()) authState = 'unsaved'
+      else authState = 'ok'
+      cur = codexacc.currentCodexSlotId()
+    } catch {
+      authState = 'broken'
+    }
+    let slots: codexacc.CodexSlot[] = []
+    try {
+      slots = codexacc.listCodexSlots()
+    } catch {
+      slots = []
+    }
+    const accountsView: CodexAccountView[] = slots.map((s) => {
+      const u = readCodexUsage(s.id)
+      return {
+        id: s.id,
+        name: s.name,
+        email: s.email,
+        plan: s.plan,
+        active: s.id === cur,
+        needs_login: !!s.needs_login,
+        usage: u
+          ? {
+              ts: u.ts,
+              fiveHour: u.five_hour
+                ? { usedPercent: u.five_hour.used_percent, resetsAt: u.five_hour.resets_at }
+                : null,
+              weekly: u.weekly
+                ? { usedPercent: u.weekly.used_percent, resetsAt: u.weekly.resets_at }
+                : null,
+              limitReached: u.limit_reached
+            }
+          : null,
+        error: u?.error ?? null,
+        error_kind: u?.error_kind ?? null,
+        stale: codexIsStale(u, nowSec)
+      }
+    })
+    const models: string[] = []
+    try {
+      const j = storage.readJson(paths.codexModelsCacheFile(), null)
+      const list = isObj(j) && Array.isArray(j.models) ? j.models : []
+      for (const m of list) {
+        if (isObj(m) && m.visibility === 'list' && typeof m.slug === 'string') models.push(m.slug)
+      }
+    } catch {
+      /* 讀不到就空 */
+    }
+    return {
+      codexInstalled: this.codexPath !== null,
+      codexAuthState: authState,
+      codexAccounts: accountsView,
+      codexLogin: { ...this.codexLoginView },
+      codexCurrent: cur,
+      codexQuerying: this.codexQuerying,
+      codexModels: models
+    }
+  }
+
+  // ---------- Copilot 帳號 ----------
+  private copilotLock(): FileLock | null {
+    return acquireFileLock(paths.copilotLockFile(), { staleMs: copilotacc.COPILOT_LOCK_STALE_MS })
+  }
+
+  private clearCopilotLoginDir(): void {
+    try {
+      fs.rmSync(paths.copilotLoginDir(), { recursive: true, force: true })
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  /** 偵測 copilot 安裝與版本（結果快取，每 10 分鐘重新偵測；force 時立即重測）。 */
+  async ensureCopilotDetected(force = false): Promise<void> {
+    const n = this.now()
+    if (!force && this.copilotDetectedAt !== null && n - this.copilotDetectedAt < COPILOT_DETECT_MS) return
+    this.copilotDetectedAt = n
+    try {
+      this.copilotPath = await this.findCopilotFn()
+      this.copilotVer = this.copilotPath ? await this.copilotVersionFn() : null
+    } catch {
+      this.copilotPath = null
+      this.copilotVer = null
+    }
+    this.requestPush()
+  }
+
+  private scheduleCopilotPoll(delay: number): void {
+    if (this.disposed) return
+    this.copilotPollTimer = setTimeout(() => {
+      void this.copilotPollOnce().finally(() =>
+        this.scheduleCopilotPoll(Math.max(30, Number(this.cfg.usage_poll_seconds) || 120) * 1000)
+      )
+    }, delay)
+  }
+
+  /** 持鎖短暫執行同步寫入；取不到鎖回 false（略過該次寫入）。 */
+  private withCopilotLockSync(fn: () => void): boolean {
+    const lock = this.copilotLock()
+    if (!lock) return false
+    try {
+      fn()
+      return true
+    } finally {
+      lock.release()
+    }
+  }
+
+  /** 查詢單一 Copilot slot 的額度並寫快取；401 時改用認證管理員的 token 重查。 */
+  private async copilotQuerySlot(s0: copilotacc.CopilotSlot): Promise<void> {
+    const fetchImpl = this.copilotFetchImpl ?? (globalThis.fetch as FetchLike)
+    const prev = readCopilotUsage(s0.id)
+    let r = await fetchCopilotUsage(s0.token, fetchImpl, this.nowSec())
+    if (!r.ok && r.kind === 'auth') {
+      let credToken: string | null = null
+      try {
+        credToken = await this.copilotCred.read(s0.host, s0.login)
+      } catch {
+        credToken = null // 讀不到就當作沒有 token
+      }
+      if (credToken && credToken !== s0.token) {
+        const r2 = await fetchCopilotUsage(credToken, fetchImpl, this.nowSec())
+        if (r2.ok) {
+          const newToken = credToken
+          // 持鎖後重讀 slot，slot 已被刪除就不寫
+          this.withCopilotLockSync(() => {
+            if (copilotacc.readCopilotSlot(s0.id)) copilotacc.writeCopilotSlotToken(s0.id, newToken)
+          })
+        }
+        r = r2
+      }
+    }
+    // 查詢期間 slot 可能被刪除：不再寫快取或 slot
+    if (!copilotacc.readCopilotSlot(s0.id)) return
+    if (r.ok) {
+      writeCopilotUsage(s0.id, r.usage)
+      const cur = copilotacc.readCopilotSlot(s0.id) ?? s0
+      const planChanged = r.usage.plan !== null && r.usage.plan !== cur.plan
+      if (cur.needs_login || planChanged) {
+        this.withCopilotLockSync(() => {
+          if (!copilotacc.readCopilotSlot(s0.id)) return
+          if (cur.needs_login) copilotacc.setCopilotNeedsLogin(s0.id, false)
+          if (planChanged) copilotacc.setCopilotSlotPlan(s0.id, r.usage.plan)
+        })
+      }
+      return
+    }
+    if (r.kind === 'auth') {
+      this.withCopilotLockSync(() => {
+        if (copilotacc.readCopilotSlot(s0.id)) copilotacc.setCopilotNeedsLogin(s0.id, true)
+      })
+    }
+    writeCopilotUsage(s0.id, copilotFailedUsage(prev, r.kind, r.status, this.nowSec()))
+  }
+
+  /** 查詢所有 Copilot 帳號的額度一次。未安裝或正在查詢時回傳 false。 */
+  async copilotPollOnce(): Promise<boolean> {
+    if (this.copilotQuerying || this.disposed) return false
+    await this.ensureCopilotDetected()
+    if (!this.copilotPath) return false
+    this.copilotQuerying = true
+    this.requestPush()
+    try {
+      for (const s0 of copilotacc.listCopilotSlots()) {
+        if (this.disposed) break
+        try {
+          await this.copilotQuerySlot(s0)
+        } catch (e) {
+          this.log('warn', t('err.copilotUsageFailed', { detail: errMsg(e) }))
+        }
+      }
+      return true
+    } catch (e) {
+      this.log('error', t('err.copilotUsageFailed', { detail: errMsg(e) }))
+      return true
+    } finally {
+      this.copilotQuerying = false
+      this.requestPush()
+    }
+  }
+
+  copilotRefreshUsage(): Promise<Result> {
+    return this.guard(async () => {
+      await this.ensureCopilotDetected()
+      if (!this.copilotPath) return fail(t('err.copilotNotInstalled'), 'INVALID')
+      if (this.copilotQuerying) return ok
+      await this.copilotPollOnce()
+      return ok
+    })
+  }
+
+  /** 持有 copilot.lock 執行一個手動操作；取不到鎖回 BUSY。 */
+  private async withCopilotLock(fn: () => Promise<Result> | Result): Promise<Result> {
+    const lock = this.copilotLock()
+    if (!lock) return fail(t('err.copilotBusy'), 'BUSY')
+    try {
+      return await fn()
+    } finally {
+      lock.release()
+    }
+  }
+
+  private afterCopilotChange(): void {
+    this.requestPush()
+    if (!this.pollDisabled && this.copilotPath) void this.copilotPollOnce()
+  }
+
+  copilotSaveCurrent(name?: string): Promise<Result> {
+    return this.guard(async () => {
+      const r = await this.withCopilotLock(async () => {
+        let cfg: ReturnType<typeof readCopilotConfig>
+        try {
+          cfg = readCopilotConfig()
+        } catch {
+          return fail(t('err.copilotConfigBroken'), 'INVALID')
+        }
+        const user = cfg ? currentCopilotUser(cfg.data) : null
+        if (!user) return fail(t('err.copilotNoLogin'), 'INVALID')
+        if (user.host !== COPILOT_HOST) return fail(t('err.copilotHostUnsupported'), 'INVALID')
+        let token: string | null = null
+        try {
+          token = await this.copilotCred.read(user.host, user.login)
+        } catch {
+          token = null
+        }
+        if (!token) return fail(t('err.copilotNoToken'), 'INVALID')
+        const slot = copilotacc.saveCopilotSlot(
+          { host: user.host, login: user.login, token },
+          name ? String(name) : undefined
+        )
+        this.log('info', t('log.copilotLoginSaved', { name: slot.name, login: slot.login }))
+        return ok
+      })
+      if (r.ok) this.afterCopilotChange()
+      return r
+    })
+  }
+
+  copilotRename(id: string, name: string): Promise<Result> {
+    return this.guard(() =>
+      this.withCopilotLock(() => {
+        copilotacc.renameCopilot(id, String(name ?? ''))
+        return ok
+      })
+    )
+  }
+
+  copilotDelete(id: string): Promise<Result> {
+    return this.guard(() =>
+      this.withCopilotLock(() => {
+        const slot = copilotacc.listCopilotSlots().find((s) => s.id === id)
+        if (!slot) return fail(t('err.copilotSlotMissing'), 'INVALID')
+        if (copilotacc.currentCopilotSlotId() === id) return fail(t('err.copilotDeleteActive'), 'INVALID')
+        copilotacc.deleteCopilot(id)
+        this.requestPush()
+        return ok
+      })
+    )
+  }
+
+  copilotSwitch(id: string): Promise<Result> {
+    return this.guard(() => this.switchCopilotAccount(id, { auto: false, reason: 'manual' }))
+  }
+
+  /**
+   * 切換 Copilot 帳號（手動與自動共用）。持有 copilot.lock 期間：結束互動式 copilot、
+   * 補寫認證管理員、改 config.json；放鎖後才接續（注入 copilot --resume）。
+   */
+  private async switchCopilotAccount(
+    id: string,
+    o: { auto: boolean; reason: 'limit' | 'threshold' | 'manual' }
+  ): Promise<Result> {
+    if (this.copilotSwitching) return fail(t('err.copilotBusy'), 'BUSY')
+    await this.ensureCopilotDetected()
+    if (!this.copilotPath) return fail(t('err.copilotNotInstalled'), 'INVALID')
+    const target = copilotacc.listCopilotSlots().find((s) => s.id === id)
+    if (!target) return fail(t('err.copilotSlotMissing'), 'INVALID')
+    const lock = this.copilotLock()
+    if (!lock) return fail(t('err.copilotBusy'), 'BUSY')
+    let released = false
+    const release = (): void => {
+      if (!released) {
+        released = true
+        lock.release()
+      }
+    }
+    this.copilotSwitching = true
+    try {
+      let resume: Array<{
+        pid: number
+        shell: sessions.ProcInfo | null
+        kind: sessions.ShellKind
+        sessionId: string | null
+        exe: string
+      }> = []
+      let abortResume: typeof resume = []
+      let aborted = false
+      let fromName = t('tray.unsaved')
+      let switchErr: string | null = null
+      try {
+        try {
+          readCopilotConfig()
+        } catch {
+          return fail(t('err.copilotConfigBroken'), 'INVALID')
+        }
+        const curId = copilotacc.currentCopilotSlotId()
+        if (curId === id) return fail(t('err.alreadyActive'), 'INVALID')
+        fromName = copilotacc.listCopilotSlots().find((s) => s.id === curId)?.name ?? fromName
+
+        const procs = await this.cli.listProcesses()
+        this.lastProcs = { at: this.now(), procs }
+        const byPid = new Map(procs.map((p) => [p.pid, p]))
+        const interactive = copilotTopLevel(procs).filter((x) => x.kind === 'interactive')
+        resume = interactive.map((top) => {
+          const shell = copilotShellOf(top.proc, byPid)
+          return {
+            pid: top.proc.pid,
+            shell,
+            kind: sessions.shellKindOf(shell?.name),
+            sessionId: copilotSessionOf(top.pids),
+            exe: copilotExeOf(top.proc) ?? (this.copilotPath as string)
+          }
+        })
+        for (const top of interactive) {
+          try {
+            await this.cli.kill(top.proc.pid)
+          } catch {
+            /* 以存活檢查為準 */
+          }
+        }
+        if (interactive.length && !(await this.waitCodexGone(interactive.map((x) => x.proc.pid)))) {
+          this.log('warn', t('log.copilotSwitchAborted'))
+          // 已確認結束的 copilot 用原帳號接續；仍存活的不處理
+          abortResume = resume.filter((r) => !this.alive(r.pid))
+          aborted = true
+        } else {
+          try {
+            await this.copilotCred.ensure(target.host, target.login, target.token)
+            copilotacc.switchCopilotConfig(id)
+          } catch (e) {
+            switchErr = errMsg(e)
+          }
+        }
+      } finally {
+        release()
+      }
+
+      const prompt =
+        o.auto && o.reason === 'limit' && String(this.cfg.continue_prompt ?? '').trim()
+          ? String(this.cfg.continue_prompt)
+          : null
+
+      if (aborted) {
+        await this.resumeCopilot(abortResume, prompt)
+        return fail(t('log.copilotSwitchAborted'), 'BUSY')
+      }
+      if (switchErr !== null) {
+        // 互動式 copilot 可能已被結束：仍接續原帳號的 session，不讓使用者丟失工作
+        this.log('error', switchErr)
+        await this.resumeCopilot(resume, prompt)
+        this.afterCopilotChange()
+        return fail(switchErr)
+      }
+
+      this.copilotLastSwitchAt = Math.floor(this.nowSec())
+      this.copilotExhaustKey = null
+      this.copilotNotifiedKey = null
+      const reasonText =
+        o.reason === 'limit'
+          ? t('copilot.reasonLimit')
+          : o.reason === 'threshold'
+            ? t('copilot.reasonThreshold')
+            : t('copilot.reasonManual')
+      if (o.auto) {
+        this.log('info', t('log.copilotAutoSwitched', { from: fromName, to: target.name, reason: reasonText }))
+        this.notify(
+          t('notify.copilotAutoSwitchedTitle'),
+          t('notify.copilotAutoSwitchedBody', { from: fromName, to: target.name, reason: reasonText })
+        )
+      } else {
+        this.log('info', t('log.copilotSwitched', { from: fromName, to: target.name }))
+      }
+      await this.resumeCopilot(resume, prompt)
+      this.afterCopilotChange()
+      return ok
+    } finally {
+      this.copilotSwitching = false
+      release()
+    }
+  }
+
+  /** 切換後接續被結束的互動式 copilot：每個 shell 一次，優先注入原 shell，失敗或不能注入時開新分頁。 */
+  private async resumeCopilot(
+    targets: Array<{
+      pid: number
+      shell: sessions.ProcInfo | null
+      kind: sessions.ShellKind
+      sessionId: string | null
+      exe: string
+    }>,
+    prompt: string | null
+  ): Promise<void> {
+    const seen = new Set<number>()
+    for (const tg of targets) {
+      if (tg.shell) {
+        if (seen.has(tg.shell.pid)) continue
+        seen.add(tg.shell.pid)
+      }
+      const where = t('common.where', { cwd: t('common.unknownFolder'), pid: tg.shell?.pid ?? tg.pid })
+      let okInject = false
+      if (tg.shell && (tg.kind === 'powershell' || tg.kind === 'cmd') && this.alive(tg.shell.pid)) {
+        let line = copilotResumeLine(tg.exe, tg.kind, tg.sessionId, prompt)
+        if (!line && prompt) line = copilotResumeLine(tg.exe, tg.kind, tg.sessionId, null)
+        if (line) {
+          await sleep(this.injectDelayMs)
+          try {
+            okInject = await this.cli.inject(tg.shell.pid, line)
+          } catch {
+            okInject = false
+          }
+          if (!okInject) this.log('warn', t('log.copilotResumeFailed', { where }))
+        }
+      }
+      if (okInject) {
+        this.log('info', t('log.copilotResumedInPlace', { where }))
+        continue
+      }
+      try {
+        this.launchCopilotResumeFn(tg.exe, copilotResumeArgs(tg.sessionId, prompt))
+        this.log('info', t('log.copilotResumedNewWindow', { where }))
+      } catch {
+        /* 開不了分頁就只記 log */
+      }
+    }
+  }
+
+  /** Copilot 自動切換判斷（掛在 tick() 外層；自己的 try/catch 與重入旗標）。 */
+  async copilotTick(): Promise<void> {
+    if (this.copilotTicking || this.copilotSwitching || this.disposed) return
+    this.copilotTicking = true
+    try {
+      await this.copilotTickInner()
+    } catch (e) {
+      this.log('error', t('log.pollFailed', { error: errMsg(e) }))
+    } finally {
+      this.copilotTicking = false
+    }
+  }
+
+  private async copilotTickInner(): Promise<void> {
+    if (!this.copilotPath || !this.cfg.auto_switch) return
+    const nowSec = this.nowSec()
+    if (nowSec < this.copilotRetryAt) return
+    const curId = copilotacc.currentCopilotSlotId()
+    if (!curId) return
+    const th = thresholdsFromConfig(this.cfg)
+    const procs = await this.codexProcs()
+    const tops = copilotTopLevel(procs)
+    const d = decideCopilot({
+      usage: readCopilotUsage(curId),
+      thresholds: th,
+      hasInteractive: tops.some((x) => x.kind === 'interactive'),
+      autoSwitch: !!this.cfg.auto_switch,
+      lastSwitchAt: this.copilotLastSwitchAt,
+      notifiedKey: this.copilotNotifiedKey,
+      now: nowSec
+    })
+    if (d.action === 'none') return
+    const slots = copilotacc.listCopilotSlots()
+    if (d.action === 'notify') {
+      this.copilotNotifiedKey = d.key
+      const name = slots.find((s) => s.id === curId)?.name ?? ''
+      this.notify(t('notify.copilotThresholdTitle'), t('notify.copilotThresholdBody', { name }))
+      return
+    }
+    const next = pickNextCopilot(slots, readCopilotUsage, th, nowSec, curId)
+    if (!next) {
+      const reset = earliestCopilotReset(slots, readCopilotUsage, th, nowSec)
+      const key = String(reset ?? 'none')
+      if (key !== this.copilotExhaustKey) {
+        this.copilotExhaustKey = key
+        this.notify(
+          t('notify.copilotAllExhaustedTitle'),
+          t('notify.copilotAllExhaustedBody', { time: reset ? fmtTs(reset) : '-' })
+        )
+      }
+      return
+    }
+    let res: Result
+    try {
+      res = await this.switchCopilotAccount(next.id, { auto: true, reason: d.reason })
+    } catch (e) {
+      res = fail(errMsg(e))
+    }
+    if (!res.ok) {
+      this.copilotRetryAt = nowSec + COPILOT_RETRY_PAUSE_S
+      this.log('warn', res.error)
+    }
+  }
+
+  // ---- 新增 Copilot 帳號流程 ----
+  private setCopilotLogin(v: CopilotLoginView): void {
+    this.copilotLoginView = v
+    this.requestPush()
+  }
+
+  copilotStartLogin(): Promise<Result> {
+    return this.guard(async () => {
+      if (this.copilotLoginCtx || this.copilotLoginStarting) {
+        return fail(t('err.copilotLoginInProgress'), 'BUSY')
+      }
+      this.copilotLoginStarting = true // 同步設起來，避免第一個 await 期間重複啟動
+      try {
+        await this.ensureCopilotDetected()
+        if (!this.copilotPath) return fail(t('err.copilotNotInstalled'), 'INVALID')
+        this.clearCopilotLoginDir()
+        fs.mkdirSync(paths.copilotLoginDir(), { recursive: true })
+        const h = this.launchCopilotLoginFn(paths.copilotLoginDir())
+        if (!h) {
+          this.clearCopilotLoginDir()
+          return fail(t('err.copilotLoginFailed'))
+        }
+        this.copilotLoginCtx = { pid: h.pid, startedMs: this.now() }
+        this.setCopilotLogin({ state: 'waiting' })
+        this.scheduleCopilotLoginPoll()
+        return ok
+      } finally {
+        this.copilotLoginStarting = false
+      }
+    })
+  }
+
+  private scheduleCopilotLoginPoll(): void {
+    if (this.copilotLoginTimer) clearTimeout(this.copilotLoginTimer)
+    if (this.disposed) return
+    this.copilotLoginTimer = setTimeout(() => {
+      void this.copilotLoginTick().then(() => {
+        if (this.copilotLoginCtx) this.scheduleCopilotLoginPoll()
+      })
+    }, COPILOT_LOGIN_POLL_MS)
+  }
+
+  /** 結束登入流程：pid 存活才結束子程序樹，清空 login/。 */
+  private async endCopilotLogin(view: CopilotLoginView): Promise<void> {
+    const ctx = this.copilotLoginCtx
+    this.copilotLoginCtx = null
+    if (this.copilotLoginTimer) clearTimeout(this.copilotLoginTimer)
+    this.copilotLoginTimer = null
+    if (ctx && this.alive(ctx.pid)) {
+      try {
+        await this.cli.kill(ctx.pid)
+      } catch {
+        /* 忽略 */
+      }
+    }
+    this.clearCopilotLoginDir()
+    this.setCopilotLogin(view)
+  }
+
+  copilotCancelLogin(): Promise<Result> {
+    return this.guard(async () => {
+      // 流程已結束（done／failed）時，「關閉」只把狀態清回 idle
+      if (!this.copilotLoginCtx) {
+        if (this.copilotLoginView.state !== 'idle') this.setCopilotLogin({ state: 'idle' })
+        return ok
+      }
+      await this.endCopilotLogin({ state: 'idle' })
+      return ok
+    })
+  }
+
+  /** 登入流程檢查一次（每 2 秒；測試可直接呼叫）。 */
+  async copilotLoginTick(): Promise<void> {
+    const ctx = this.copilotLoginCtx
+    if (!ctx || this.copilotLoginBusy) return
+    this.copilotLoginBusy = true
+    try {
+      if (this.now() - ctx.startedMs > COPILOT_LOGIN_TIMEOUT_MS) {
+        await this.endCopilotLogin({ state: 'failed', message: t('err.copilotLoginTimeout') })
+        return
+      }
+      const file = path.join(paths.copilotLoginDir(), 'config.json')
+      const readUser = (): { host: string; login: string } | null => {
+        try {
+          const cfg = readCopilotConfig(file)
+          return cfg ? currentCopilotUser(cfg.data) : null
+        } catch {
+          return null // 壞檔視為尚未完成（可能還在寫入）
+        }
+      }
+      let user = readUser()
+      if (!user && !this.alive(ctx.pid)) user = readUser() // 子程序結束前最後一次寫入
+      if (user) {
+        if (user.host !== COPILOT_HOST) {
+          await this.endCopilotLogin({ state: 'failed', message: t('err.copilotHostUnsupported') })
+          return
+        }
+        // config 可能先於 token 寫入認證管理員：每次間隔重試，最多 5 次
+        let token: string | null = null
+        for (let i = 0; i <= COPILOT_TOKEN_RETRIES && !token; i++) {
+          try {
+            token = await this.copilotCred.read(user.host, user.login)
+          } catch {
+            token = null
+          }
+          if (this.copilotLoginCtx !== ctx) return // 已取消：不存檔、不改狀態
+          if (!token && i < COPILOT_TOKEN_RETRIES) await sleep(this.copilotTokenRetryMs)
+          if (this.copilotLoginCtx !== ctx) return
+        }
+        if (this.copilotLoginCtx !== ctx) return
+        if (!token) {
+          await this.endCopilotLogin({ state: 'failed', message: t('err.copilotLoginFailed') })
+          return
+        }
+        const lock = this.copilotLock()
+        if (!lock) return // 下次再試
+        if (this.copilotLoginCtx !== ctx) {
+          lock.release()
+          return
+        }
+        let slot: copilotacc.CopilotSlot
+        try {
+          slot = copilotacc.saveCopilotSlot({ host: user.host, login: user.login, token })
+        } catch (e) {
+          lock.release()
+          await this.endCopilotLogin({ state: 'failed', message: errMsg(e) })
+          return
+        }
+        lock.release()
+        try {
+          await this.copilotQuerySlot(slot)
+        } catch {
+          /* 額度之後由輪詢補上 */
+        }
+        if (this.copilotLoginCtx !== ctx) return
+        const msg = t('log.copilotLoginSaved', { name: slot.name, login: slot.login })
+        this.log('info', msg)
+        await this.endCopilotLogin({ state: 'done', message: msg })
+        return
+      }
+      if (!this.alive(ctx.pid)) {
+        await this.endCopilotLogin({ state: 'failed', message: t('err.copilotLoginFailed') })
+      }
+    } finally {
+      this.copilotLoginBusy = false
+    }
+  }
+
+  private buildCopilotState(): Pick<
+    AppState,
+    | 'copilotInstalled'
+    | 'copilotVersion'
+    | 'copilotAuthState'
+    | 'copilotAccounts'
+    | 'copilotLogin'
+    | 'copilotCurrent'
+    | 'copilotQuerying'
+    | 'copilotModels'
+  > {
+    const nowSec = this.nowSec()
+    let cur: string | null = null
+    let authState: AppState['copilotAuthState'] = 'none'
+    try {
+      authState = copilotacc.copilotAuthState()
+      cur = copilotacc.currentCopilotSlotId()
+    } catch {
+      authState = 'broken'
+    }
+    let slots: copilotacc.CopilotSlot[] = []
+    try {
+      slots = copilotacc.listCopilotSlots()
+    } catch {
+      slots = []
+    }
+    const accountsView: CopilotAccountView[] = slots.map((s) => {
+      const u = readCopilotUsage(s.id)
+      return {
+        id: s.id,
+        name: s.name,
+        login: s.login,
+        plan: u?.plan ?? s.plan,
+        active: s.id === cur,
+        needs_login: !!s.needs_login,
+        usage: u
+          ? {
+              ts: u.ts,
+              plan: u.plan,
+              sku: u.sku,
+              premium: u.premium
+                ? {
+                    entitlement: u.premium.entitlement,
+                    remaining: u.premium.remaining,
+                    usedPercent: u.premium.used_percent,
+                    unlimited: u.premium.unlimited,
+                    overagePermitted: u.premium.overage_permitted
+                  }
+                : null,
+              resetsAt: u.resets_at,
+              limitReached: u.limit_reached,
+              error: u.error,
+              errorKind: u.error_kind ?? null
+            }
+          : null,
+        stale: copilotIsStale(u, nowSec),
+        error: u?.error ?? null,
+        error_kind: u?.error_kind ?? null
+      }
+    })
+    return {
+      copilotInstalled: this.copilotPath !== null,
+      copilotVersion: this.copilotVer,
+      copilotAuthState: authState,
+      copilotAccounts: accountsView,
+      copilotLogin: { ...this.copilotLoginView },
+      copilotCurrent: cur,
+      copilotQuerying: this.copilotQuerying,
+      copilotModels: ['auto']
+    }
+  }
+
   // ---------- agy 帳號 ----------
   private agyLock(): FileLock | null {
     return acquireFileLock(paths.agyLockFile(), { staleMs: AGY_LOCK_STALE_MS })
@@ -2170,10 +4080,10 @@ export class Controller {
   async restoreAgyLoginBackup(): Promise<void> {
     const file = paths.agyLoginBackupFile()
     if (!fs.existsSync(file)) return
-    if (dispatchlog.listRunning().length > 0) return
+    if (agyDispatchRunning()) return
     const lock = this.agyLock()
     if (!lock) return // 派工或另一個程序使用中，下次再處理
-    if (dispatchlog.listRunning().length > 0) {
+    if (agyDispatchRunning()) {
       lock.release()
       this.log('warn', t('log.agyDispatchSkipRestore'))
       return
@@ -2324,7 +4234,7 @@ export class Controller {
       this.withAgyLock(async () => {
         const target = agyacc.listAgySlots().find((s) => s.id === id)
         if (!target) return fail(t('err.agyAccountNotFound'), 'INVALID')
-        if (dispatchlog.listRunning().length > 0) {
+        if (agyDispatchRunning()) {
           return fail(t('err.agyDispatchBusy'), 'BUSY')
         }
         try {
@@ -2387,11 +4297,11 @@ export class Controller {
   agyStartLogin(): Promise<Result> {
     return this.guard(async () => {
       if (this.agyLoginCtx || this.agyBusyOp) return fail(t('err.agyLoginInProgress'), 'BUSY')
-      if (dispatchlog.listRunning().length > 0) return fail(t('err.agyDispatchBusy'), 'BUSY')
+      if (agyDispatchRunning()) return fail(t('err.agyDispatchBusy'), 'BUSY')
       if (await this.isAgyRunning()) return fail(t('err.agyCloseAll'), 'BUSY')
       const lock = this.agyLock()
       if (!lock) return fail(agyBusyMsg(), 'BUSY')
-      if (dispatchlog.listRunning().length > 0) {
+      if (agyDispatchRunning()) {
         lock.release()
         return fail(t('err.agyDispatchBusy'), 'BUSY')
       }
@@ -3110,6 +5020,7 @@ export class Controller {
       runningViews = dispatchlog.listRunning().map((r) => ({
         id: r.id,
         role: r.role,
+        provider: r.provider,
         model: r.model,
         account: r.account,
         cwd: r.cwd,
@@ -3127,7 +5038,9 @@ export class Controller {
         status: r.status,
         provider: r.provider,
         model: r.model,
-        account: r.agy_account_email ?? r.attempts?.find((a) => a.account)?.account ?? null,
+        account: r.agy_account_email ??
+          r.codex_account_email ??
+          r.copilot_account_login ?? r.attempts?.find((a) => a.account)?.account ?? null,
         startedAt: r.started_at,
         endedAt: r.ended_at,
         message: r.message
@@ -3146,6 +5059,8 @@ export class Controller {
       agyQuerying: this.agyQuerying,
       routing,
       agyModels: [...modelSet].sort(),
+      ...this.buildCodexState(),
+      ...this.buildCopilotState(),
       dispatch: {
         running: runningViews,
         recent: recentViews,

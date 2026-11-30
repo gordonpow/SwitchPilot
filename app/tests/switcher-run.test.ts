@@ -1,8 +1,18 @@
 import { spawn } from 'node:child_process'
 import * as fs from 'node:fs'
+import { acquireFileLock } from '../src/core/filelock'
 import * as path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
+  codexAuthFile,
+  codexExhaustedFile,
+  codexLockFile,
+  codexSlotsDir,
+  codexUsageDir,
+  copilotConfigFile,
+  copilotExhaustedFile,
+  copilotLockFile,
+  copilotSlotsDir,
   agyExhaustedFile,
   agyLockFile,
   agyQuotaDir,
@@ -20,7 +30,10 @@ import { useTempEnv } from './helpers'
 const ROOT = path.resolve(__dirname, '..')
 const SCRIPT = path.join(ROOT, 'resources', 'scripts', 'switcher-run.cjs')
 const FAKE_AGY = path.join(__dirname, 'fixtures', 'fake-agy.cjs')
+const FAKE_CODEX = path.join(__dirname, 'fixtures', 'fake-codex.cjs')
+const FAKE_COPILOT = path.join(__dirname, 'fixtures', 'fake-copilot.cjs')
 const MODEL = 'gemini-3.8-flash-high'
+const CMODEL = 'gpt-6.1-sol'
 
 interface RunOut {
   code: number
@@ -623,5 +636,563 @@ describe('switcher-run.cjs', () => {
     const names = fs.readdirSync(dispatchDir()).filter((f) => f.endsWith('.json'))
     expect(names).toHaveLength(200)
     expect(names).not.toContain(`${String(1000).padStart(19, '0')}.json`)
+  })
+
+  // ---- codex ----
+  const codexLog = (): string => f('codex.log.jsonl')
+  const mkJwt = (claims: Record<string, unknown>): string =>
+    'x.' + Buffer.from(JSON.stringify(claims)).toString('base64url') + '.y'
+  const codexAuthOf = (id: string, email: string): Record<string, unknown> => ({
+    auth_mode: 'chatgpt',
+    tokens: {
+      id_token: mkJwt({
+        sub: 's-' + id,
+        email,
+        'https://api.openai.com/auth': { chatgpt_user_id: 'u-' + id, chatgpt_plan_type: 'pro' }
+      }),
+      access_token: mkJwt({ exp: 4102444800 }),
+      refresh_token: 'SECRET-CODEX-REFRESH-' + id,
+      account_id: 'acct-' + id
+    },
+    last_refresh: '2026-11-17T00:00:00Z'
+  })
+  function addCodexSlot(id: string, email: string): void {
+    writeJsonAtomic(path.join(codexSlotsDir(), `${id}.json`), {
+      id,
+      name: email.split('@')[0],
+      auth: codexAuthOf(id, email),
+      saved_at: 1000 + Number.parseInt(id, 16)
+    })
+  }
+  function setCodexActive(id: string, email: string): void {
+    writeJsonAtomic(codexAuthFile(), codexAuthOf(id, email))
+  }
+  const codexActiveEmail = (): string | null => {
+    const v = readJson(codexAuthFile(), null) as { tokens: { id_token: string } } | null
+    if (!v) return null
+    return (
+      JSON.parse(Buffer.from(v.tokens.id_token.split('.')[1], 'base64url').toString()) as {
+        email: string
+      }
+    ).email
+  }
+  const codexCalls = (): { argv: string[]; stdin: string; email: string | null; mode: string }[] =>
+    fs.existsSync(codexLog())
+      ? fs
+          .readFileSync(codexLog(), 'utf-8')
+          .split(/\r?\n/)
+          .filter(Boolean)
+          .map(
+            (l) =>
+              JSON.parse(l) as { argv: string[]; stdin: string; email: string | null; mode: string }
+          )
+      : []
+  function useCodexRouting(accounts?: string[]): void {
+    writeJsonAtomic(routingFile(), {
+      version: 1,
+      roles: {
+        implement: [
+          { provider: 'codex', model: CMODEL, ...(accounts ? { accounts } : {}) },
+          { provider: 'claude', model: 'sonnet' }
+        ]
+      }
+    })
+  }
+  const crun = (
+    extra: string[] = [],
+    env: Record<string, string | undefined> = {}
+  ): Promise<RunOut> =>
+    run(extra, {
+      SWITCHPILOT_CODEX_BIN: FAKE_CODEX,
+      FAKE_CODEX_LOG: codexLog(),
+      FAKE_CODEX_COUNTER: f('codex.counter'),
+      ...env
+    })
+  const codexUsage = (five: number, reset: number | null): unknown => ({
+    ts: Math.floor(Date.now() / 1000),
+    plan: 'pro',
+    five_hour: { used_percent: five, resets_at: reset },
+    weekly: null,
+    limit_reached: false,
+    error: null
+  })
+
+  it('codex 成功：用目前帳號、參數含 -o 且不含 --no-daemon、提示由 stdin 傳入、寫 dispatch、釋放鎖', async () => {
+    addCodexSlot('aaaaaa', 'a@x.com')
+    setCodexActive('aaaaaa', 'a@x.com')
+    useCodexRouting()
+    const r = await crun([], { FAKE_CODEX_MODE: 'ok' })
+    expect(r.code).toBe(0)
+    expect(r.result.provider).toBe('codex')
+    expect(r.result.model).toBe(CMODEL)
+    expect(r.result.codex_account_email).toBe('a@x.com')
+    expect(r.result.note).toBeUndefined()
+    expect(fs.readFileSync(outFile(), 'utf-8')).toContain('codex 實作完成')
+    const [c] = codexCalls()
+    expect(c.argv).toEqual([
+      'exec',
+      '-m',
+      CMODEL,
+      '-s',
+      'workspace-write',
+      '--skip-git-repo-check',
+      '-C',
+      root(),
+      '-o',
+      outFile(),
+      '-'
+    ])
+    expect(c.stdin).toBe('請實作功能 X')
+    expect(fs.existsSync(codexLockFile())).toBe(false)
+    const files = fs.readdirSync(dispatchDir()).filter((n) => n.endsWith('.json'))
+    const d = fs.readFileSync(path.join(dispatchDir(), files[0]), 'utf-8')
+    expect(JSON.parse(d)).toMatchObject({ provider: 'codex', codex_account_email: 'a@x.com' })
+    expect(d).not.toContain('SECRET')
+    expect(r.stdout + r.stderr).not.toContain('SECRET')
+    const running = fs.existsSync(dispatchRunningDir()) ? fs.readdirSync(dispatchRunningDir()) : []
+    expect(running).toHaveLength(0)
+  })
+
+  it('codex：--allow 被忽略並在結果加 note', async () => {
+    addCodexSlot('aaaaaa', 'a@x.com')
+    setCodexActive('aaaaaa', 'a@x.com')
+    useCodexRouting()
+    const r = await crun(['--allow', 'npm test'], { FAKE_CODEX_MODE: 'ok' })
+    expect(r.code).toBe(0)
+    expect(r.result.note).toBe('allow ignored for codex')
+    expect(codexCalls()[0].argv.join(' ')).not.toContain('npm test')
+  })
+
+  it('codex 切換：目前帳號已標記用完時 auth.json 換成目標 slot', async () => {
+    addCodexSlot('aaaaaa', 'a@x.com')
+    addCodexSlot('bbbbbb', 'b@x.com')
+    setCodexActive('aaaaaa', 'a@x.com')
+    writeJsonAtomic(codexExhaustedFile(), { [`aaaaaa|${CMODEL}`]: future(3600) })
+    useCodexRouting()
+    const r = await crun([], { FAKE_CODEX_MODE: 'ok' })
+    expect(r.code).toBe(0)
+    expect(r.result.codex_account_email).toBe('b@x.com')
+    expect(codexCalls()[0].email).toBe('b@x.com')
+    expect(codexActiveEmail()).toBe('b@x.com')
+  })
+
+  it('codex 額度錯誤：標記 exhausted（無達門檻視窗時為 now+5h）、換下一個帳號重跑', async () => {
+    addCodexSlot('aaaaaa', 'a@x.com')
+    addCodexSlot('bbbbbb', 'b@x.com')
+    setCodexActive('aaaaaa', 'a@x.com')
+    writeJsonAtomic(path.join(codexUsageDir(), 'aaaaaa.json'), codexUsage(10, future(7200)))
+    useCodexRouting()
+    const before = future(0)
+    const r = await crun([], { FAKE_CODEX_SEQ: 'quota_stderr,ok' })
+    expect(r.code).toBe(0)
+    expect(r.result.codex_account_email).toBe('b@x.com')
+    expect(r.result.attempts.map((a) => a.outcome)).toEqual(['quota_exhausted', 'ok'])
+    expect(codexCalls().map((c) => c.email)).toEqual(['a@x.com', 'b@x.com'])
+    expect(codexActiveEmail()).toBe('b@x.com')
+    const ex = readJson(codexExhaustedFile()) as Record<string, number>
+    expect(ex[`aaaaaa|${CMODEL}`]).toBeGreaterThanOrEqual(before + 5 * 3600 - 5)
+    expect(ex[`aaaaaa|${CMODEL}`]).toBeLessThanOrEqual(before + 5 * 3600 + 60)
+    const running = fs.existsSync(dispatchRunningDir()) ? fs.readdirSync(dispatchRunningDir()) : []
+    expect(running).toHaveLength(0)
+  })
+
+  it('codex：全部帳號用完則改清單下一項（delegate，exit 10）', async () => {
+    addCodexSlot('aaaaaa', 'a@x.com')
+    setCodexActive('aaaaaa', 'a@x.com')
+    useCodexRouting()
+    const r = await crun([], { FAKE_CODEX_MODE: 'quota_stderr' })
+    expect(r.code).toBe(10)
+    expect(r.result.provider).toBe('claude')
+    expect(r.result.attempts.map((a) => a.outcome)).toEqual(['quota_exhausted', 'delegate'])
+  })
+
+  it('codex 互動式程序執行中：不切換，目前帳號不可用時改清單下一項', async () => {
+    addCodexSlot('aaaaaa', 'a@x.com')
+    addCodexSlot('bbbbbb', 'b@x.com')
+    setCodexActive('aaaaaa', 'a@x.com')
+    writeJsonAtomic(codexExhaustedFile(), { [`aaaaaa|${CMODEL}`]: future(3600) })
+    useCodexRouting()
+    writeJsonAtomic(f('procs.json'), [
+      { pid: 99, ppid: 1, name: 'codex.exe', cmdline: 'C:/npm/node_modules/@openai/codex/vendor/codex.exe', created: 0 }
+    ])
+    const r = await crun([], { FAKE_CODEX_MODE: 'ok' })
+    expect(r.code).toBe(10)
+    expect(r.result.attempts[0].outcome).toBe('skipped_codex_running')
+    expect(codexCalls()).toHaveLength(0)
+    expect(codexActiveEmail()).toBe('a@x.com')
+  })
+
+  it('codex 目前 auth.json 是 apikey：不切換、不覆寫，outcome 為 switch_failed', async () => {
+    addCodexSlot('aaaaaa', 'a@x.com')
+    addCodexSlot('bbbbbb', 'b@x.com')
+    writeJsonAtomic(codexAuthFile(), { auth_mode: 'apikey', OPENAI_API_KEY: 'sk-SECRET' })
+    useCodexRouting()
+    const r = await crun([], { FAKE_CODEX_MODE: 'ok' })
+    expect(r.code).toBe(10)
+    expect(r.result.attempts.some((a) => a.outcome === 'switch_failed')).toBe(true)
+    expect(codexCalls()).toHaveLength(0)
+    expect((readJson(codexAuthFile()) as { auth_mode: string }).auth_mode).toBe('apikey')
+  })
+
+  it('codex 額度錯誤後 exhausted 檔寫入且 codex.lock 已釋放', async () => {
+    addCodexSlot('aaaaaa', 'a@x.com')
+    setCodexActive('aaaaaa', 'a@x.com')
+    useCodexRouting()
+    await crun([], { FAKE_CODEX_MODE: 'quota_stderr' })
+    const ex = readJson(codexExhaustedFile()) as Record<string, number>
+    expect(ex[`aaaaaa|${CMODEL}`]).toBeGreaterThan(0)
+    expect(fs.existsSync(path.join(path.dirname(codexExhaustedFile()), 'codex.lock'))).toBe(false)
+  })
+
+  it('codex 互動式程序執行中：目前使用中的帳號仍可直接用', async () => {
+    addCodexSlot('aaaaaa', 'a@x.com')
+    addCodexSlot('bbbbbb', 'b@x.com')
+    setCodexActive('aaaaaa', 'a@x.com')
+    useCodexRouting()
+    writeJsonAtomic(f('procs.json'), [
+      { pid: 99, ppid: 1, name: 'codex.exe', cmdline: 'C:/npm/node_modules/@openai/codex/vendor/codex.exe', created: 0 }
+    ])
+    const r = await crun([], { FAKE_CODEX_MODE: 'ok' })
+    expect(r.code).toBe(0)
+    expect(r.result.codex_account_email).toBe('a@x.com')
+  })
+
+  it('codex 其他派工執行中：不切換到其他帳號', async () => {
+    addCodexSlot('aaaaaa', 'a@x.com')
+    addCodexSlot('bbbbbb', 'b@x.com')
+    setCodexActive('aaaaaa', 'a@x.com')
+    writeJsonAtomic(codexExhaustedFile(), { [`aaaaaa|${CMODEL}`]: future(3600) })
+    useCodexRouting()
+    writeJsonAtomic(path.join(dispatchRunningDir(), 'other.json'), {
+      id: 'other',
+      pid: process.pid,
+      role: 'implement',
+      provider: 'codex',
+      model: CMODEL,
+      slot_id: 'aaaaaa',
+      account: 'a@x.com',
+      cwd: root(),
+      out: outFile(),
+      started_at: Date.now()
+    })
+    const r = await crun([], { FAKE_CODEX_MODE: 'ok' })
+    expect(r.code).toBe(10)
+    expect(r.result.attempts[0].outcome).toBe('skipped_codex_running')
+    expect(codexActiveEmail()).toBe('a@x.com')
+  })
+
+  it('codex 未儲存的登入：不切換（不覆蓋）', async () => {
+    addCodexSlot('aaaaaa', 'a@x.com')
+    setCodexActive('cccccc', 'unsaved@x.com')
+    useCodexRouting()
+    const r = await crun([], { FAKE_CODEX_MODE: 'ok' })
+    expect(r.code).toBe(10)
+    expect(r.result.attempts[0].outcome).toBe('skipped_unsaved_login')
+    expect(codexCalls()).toHaveLength(0)
+    expect(codexActiveEmail()).toBe('unsaved@x.com')
+  })
+
+  it('codex：exit 0 且回覆含 usage limit 字樣仍算成功，不標記 exhausted', async () => {
+    addCodexSlot('aaaaaa', 'a@x.com')
+    setCodexActive('aaaaaa', 'a@x.com')
+    useCodexRouting()
+    const r = await crun([], { FAKE_CODEX_MODE: 'quota_text_ok' })
+    expect(r.code).toBe(0)
+    expect(r.result.status).toBe('ok')
+    expect(fs.existsSync(codexExhaustedFile())).toBe(false)
+  })
+
+  it('codex 其他失敗：不換帳號、不標記 exhausted，改清單下一項；exit 0 無輸出也算失敗', async () => {
+    addCodexSlot('aaaaaa', 'a@x.com')
+    addCodexSlot('bbbbbb', 'b@x.com')
+    setCodexActive('aaaaaa', 'a@x.com')
+    useCodexRouting()
+    let r = await crun([], { FAKE_CODEX_MODE: 'fail' })
+    expect(r.code).toBe(10)
+    expect(r.result.attempts[0].outcome).toBe('failed_exit_3')
+    expect(codexCalls()).toHaveLength(1)
+    expect(fs.existsSync(codexExhaustedFile())).toBe(false)
+    r = await crun([], { FAKE_CODEX_MODE: 'empty' })
+    expect(r.code).toBe(10)
+    expect(r.result.attempts[0].outcome).toBe('empty_output')
+  })
+
+  it('codex 帳號範圍（accounts）：只用指定帳號', async () => {
+    addCodexSlot('aaaaaa', 'a@x.com')
+    addCodexSlot('bbbbbb', 'b@x.com')
+    setCodexActive('aaaaaa', 'a@x.com')
+    useCodexRouting(['bbbbbb'])
+    const r = await crun([], { FAKE_CODEX_MODE: 'ok' })
+    expect(r.code).toBe(0)
+    expect(r.result.codex_account_email).toBe('b@x.com')
+    expect(codexActiveEmail()).toBe('b@x.com')
+  })
+
+  it('codex 鎖被他人持有：不執行、不切換、不刪他人的鎖', async () => {
+    addCodexSlot('aaaaaa', 'a@x.com')
+    setCodexActive('aaaaaa', 'a@x.com')
+    useCodexRouting()
+    fs.mkdirSync(path.dirname(codexLockFile()), { recursive: true })
+    fs.writeFileSync(codexLockFile(), JSON.stringify({ pid: process.pid, ts: Date.now() }))
+    const r = await crun([], { FAKE_CODEX_MODE: 'ok' })
+    expect(r.code).toBe(10)
+    expect(r.result.attempts[0].outcome).toBe('codex_busy')
+    expect(codexCalls()).toHaveLength(0)
+    expect(fs.existsSync(codexLockFile())).toBe(true)
+  })
+
+  it('codex dry-run：不執行、不切換、不寫 dispatch', async () => {
+    addCodexSlot('aaaaaa', 'a@x.com')
+    addCodexSlot('bbbbbb', 'b@x.com')
+    setCodexActive('aaaaaa', 'a@x.com')
+    useCodexRouting()
+    const r = await crun(['--dry-run'], { FAKE_CODEX_MODE: 'ok' })
+    expect(r.code).toBe(0)
+    expect(r.result.codex_account_email).toBe('a@x.com')
+    expect(codexCalls()).toHaveLength(0)
+    expect(fs.existsSync(dispatchDir())).toBe(false)
+  })
+
+  // ---- copilot ----
+  const copilotLog = (): string => f('copilot.log.jsonl')
+  const ctoken = (id: string): string => `gho_SECRETCOPILOT${id}`
+  function addCopilotSlot(id: string, login: string): void {
+    writeJsonAtomic(path.join(copilotSlotsDir(), `${id}.json`), {
+      id,
+      name: login,
+      host: 'https://github.com',
+      login,
+      token: ctoken(id),
+      plan: 'pro',
+      saved_at: 1000 + Number.parseInt(id, 16)
+    })
+  }
+  function setCopilotActive(login: string): void {
+    writeJsonAtomic(copilotConfigFile(), {
+      lastLoggedInUser: { host: 'https://github.com', login },
+      loggedInUsers: [{ host: 'https://github.com', login }]
+    })
+  }
+  interface CopilotCall {
+    argv: string[]
+    mode: string
+    hasToken: boolean
+    tokenTail: string | null
+    hasGhToken: boolean
+    hasGithubToken: boolean
+  }
+  const copilotCalls = (): CopilotCall[] =>
+    fs.existsSync(copilotLog())
+      ? fs
+          .readFileSync(copilotLog(), 'utf-8')
+          .split(/\r?\n/)
+          .filter(Boolean)
+          .map((l) => JSON.parse(l) as CopilotCall)
+      : []
+  function useCopilotRouting(accounts?: string[]): void {
+    writeJsonAtomic(routingFile(), {
+      version: 1,
+      roles: {
+        implement: [
+          { provider: 'copilot', model: 'auto', ...(accounts ? { accounts } : {}) },
+          { provider: 'claude', model: 'sonnet' }
+        ]
+      }
+    })
+  }
+  const prun = (
+    extra: string[] = [],
+    env: Record<string, string | undefined> = {},
+    opts: { prompt?: string } = {}
+  ): Promise<RunOut> =>
+    run(
+      extra,
+      {
+        SWITCHPILOT_COPILOT_BIN: FAKE_COPILOT,
+        FAKE_COPILOT_LOG: copilotLog(),
+        FAKE_COPILOT_COUNTER: f('copilot.counter'),
+        ...env
+      },
+      opts
+    )
+
+  it('copilot 成功：使用中帳號可被選、token 傳入且 GH_TOKEN 被移除、參數正確、結果不含 token', async () => {
+    addCopilotSlot('aaaaaa', 'alice')
+    setCopilotActive('alice')
+    useCopilotRouting()
+    const r = await prun(['--allow', 'npm test'], {
+      FAKE_COPILOT_MODE: 'ok',
+      GH_TOKEN: 'ghp_ENVSECRET',
+      GITHUB_TOKEN: 'ghp_ENVSECRET2'
+    })
+    expect(r.code).toBe(0)
+    expect(r.result.provider).toBe('copilot')
+    expect(r.result.copilot_account_login).toBe('alice')
+    expect(fs.readFileSync(outFile(), 'utf-8')).toContain('copilot 實作完成')
+    const [c] = copilotCalls()
+    expect(c.hasToken).toBe(true)
+    expect(c.tokenTail).toBe('aaaa')
+    expect(c.hasGhToken).toBe(false)
+    expect(c.hasGithubToken).toBe(false)
+    expect(c.argv).toEqual([
+      '-p',
+      '請實作功能 X',
+      '-s',
+      '--no-ask-user',
+      '--no-auto-update',
+      '--model',
+      'auto',
+      '-C',
+      root(),
+      '--add-dir',
+      root(),
+      '--allow-tool',
+      'write',
+      '--allow-tool',
+      'shell(npm test)'
+    ])
+    const files = fs.readdirSync(dispatchDir()).filter((n) => n.endsWith('.json'))
+    const d = fs.readFileSync(path.join(dispatchDir(), files[0]), 'utf-8')
+    expect(JSON.parse(d)).toMatchObject({ provider: 'copilot', copilot_account_login: 'alice' })
+    expect(d).not.toContain('SECRET')
+    expect(r.stdout + r.stderr).not.toContain('SECRET')
+    const running = fs.existsSync(dispatchRunningDir()) ? fs.readdirSync(dispatchRunningDir()) : []
+    expect(running).toHaveLength(0)
+  })
+
+  it('copilot 長提示：-p 改傳檔案路徑並加 --add-dir 提示檔目錄', async () => {
+    addCopilotSlot('aaaaaa', 'alice')
+    useCopilotRouting()
+    const r = await prun([], { FAKE_COPILOT_MODE: 'ok' }, { prompt: 'x'.repeat(9000) })
+    expect(r.code).toBe(0)
+    const [c] = copilotCalls()
+    expect(c.argv[1]).toBe(
+      `Read the file ${promptFile()} and follow the instructions in it exactly.`
+    )
+    expect(c.argv.slice(-2)).toEqual(['--add-dir', path.dirname(promptFile())])
+  })
+
+  it('copilot 額度錯誤：標記 exhausted（24 小時）、換下一個帳號；第一個帳號之後被排除', async () => {
+    addCopilotSlot('aaaaaa', 'alice')
+    addCopilotSlot('bbbbbb', 'bob')
+    useCopilotRouting()
+    const r = await prun([], { FAKE_COPILOT_SEQ: 'quota,ok' })
+    expect(r.code).toBe(0)
+    expect(r.result.copilot_account_login).toBe('bob')
+    expect(r.result.attempts.map((a) => a.outcome)).toEqual(['quota_exhausted', 'ok'])
+    expect(copilotCalls().map((c) => c.tokenTail)).toEqual(['aaaa', 'bbbb'])
+    const ex = readJson(copilotExhaustedFile()) as Record<string, number>
+    const until = ex['aaaaaa|auto']
+    expect(until).toBeGreaterThan(future(23 * 3600))
+    expect(until).toBeLessThan(future(25 * 3600))
+    expect(fs.existsSync(copilotLockFile())).toBe(false)
+    expect(fs.readFileSync(outFile() + '.copilot.log', 'utf-8')).toBeDefined()
+  })
+
+  it('copilot 額度錯誤但 copilot.lock 被佔用：exhausted 寫不進去，仍不會重跑同一帳號', async () => {
+    addCopilotSlot('aaaaaa', 'alice')
+    addCopilotSlot('bbbbbb', 'bob')
+    useCopilotRouting()
+    const lock = acquireFileLock(copilotLockFile(), { staleMs: 600_000 })
+    try {
+      const r = await prun([], { FAKE_COPILOT_SEQ: 'quota,ok' })
+      expect(r.code).toBe(0)
+      expect(r.result.attempts.map((a) => a.outcome)).toEqual(['quota_exhausted', 'ok'])
+      expect(copilotCalls().map((c) => c.tokenTail)).toEqual(['aaaa', 'bbbb'])
+    } finally {
+      lock?.release()
+    }
+  })
+
+  it('copilot：全部帳號用完則改清單下一項（delegate，exit 10）', async () => {
+    addCopilotSlot('aaaaaa', 'alice')
+    useCopilotRouting()
+    const r = await prun([], { FAKE_COPILOT_MODE: 'quota' })
+    expect(r.code).toBe(10)
+    expect(r.result.provider).toBe('claude')
+    expect(r.result.attempts.map((a) => a.outcome)).toEqual(['quota_exhausted', 'delegate'])
+  })
+
+  it('copilot：模型回覆（stdout）含額度字樣但 exit 0 仍為 ok', async () => {
+    addCopilotSlot('aaaaaa', 'alice')
+    useCopilotRouting()
+    const r = await prun([], { FAKE_COPILOT_MODE: 'quota_text_ok' })
+    expect(r.code).toBe(0)
+    expect(r.result.attempts.map((a) => a.outcome)).toEqual(['ok'])
+    expect(fs.existsSync(copilotExhaustedFile())).toBe(false)
+  })
+
+  it('copilot：其他失敗為 failed_exit，不標記 exhausted，改清單下一項', async () => {
+    addCopilotSlot('aaaaaa', 'alice')
+    useCopilotRouting()
+    const r = await prun([], { FAKE_COPILOT_MODE: 'fail' })
+    expect(r.code).toBe(10)
+    expect(r.result.attempts[0].outcome).toBe('failed_exit_3')
+    expect(fs.existsSync(copilotExhaustedFile())).toBe(false)
+  })
+
+  it('copilot accounts 限制：只用清單中的帳號', async () => {
+    addCopilotSlot('aaaaaa', 'alice')
+    addCopilotSlot('bbbbbb', 'bob')
+    setCopilotActive('alice')
+    useCopilotRouting(['bbbbbb'])
+    const r = await prun([], { FAKE_COPILOT_MODE: 'ok' })
+    expect(r.code).toBe(0)
+    expect(r.result.copilot_account_login).toBe('bob')
+    expect(copilotCalls().map((c) => c.tokenTail)).toEqual(['bbbb'])
+  })
+
+  it('copilot 同帳號執行數達上限：account_busy', async () => {
+    addCopilotSlot('aaaaaa', 'alice')
+    useCopilotRouting()
+    writeJsonAtomic(routingFile(), {
+      version: 1,
+      max_concurrent_per_account: 1,
+      roles: {
+        implement: [
+          { provider: 'copilot', model: 'auto' },
+          { provider: 'claude', model: 'sonnet' }
+        ]
+      }
+    })
+    fs.mkdirSync(dispatchRunningDir(), { recursive: true })
+    writeJsonAtomic(path.join(dispatchRunningDir(), 'other.json'), {
+      id: 'other',
+      pid: process.pid,
+      role: 'implement',
+      provider: 'copilot',
+      model: 'auto',
+      slot_id: 'aaaaaa',
+      account: 'alice',
+      cwd: root(),
+      out: 'x',
+      started_at: Date.now()
+    })
+    const r = await prun([], { FAKE_COPILOT_MODE: 'ok' })
+    expect(r.code).toBe(10)
+    expect(r.result.attempts[0].outcome).toBe('account_busy')
+    expect(copilotCalls()).toHaveLength(0)
+  })
+
+  it('copilot 找不到執行檔：copilot_missing 並換下一項', async () => {
+    addCopilotSlot('aaaaaa', 'alice')
+    useCopilotRouting()
+    const r = await prun([], {
+      SWITCHPILOT_COPILOT_BIN: '',
+      LOCALAPPDATA: root(),
+      PATH: path.join(root(), 'nope')
+    })
+    expect(r.code).toBe(10)
+    expect(r.result.attempts[0].outcome).toBe('copilot_missing')
+  })
+
+  it('copilot dry-run：不執行、不寫 dispatch', async () => {
+    addCopilotSlot('aaaaaa', 'alice')
+    useCopilotRouting()
+    const r = await prun(['--dry-run'], { FAKE_COPILOT_MODE: 'ok' })
+    expect(r.code).toBe(0)
+    expect(r.result.copilot_account_login).toBe('alice')
+    expect(copilotCalls()).toHaveLength(0)
+    expect(fs.existsSync(dispatchDir())).toBe(false)
   })
 })

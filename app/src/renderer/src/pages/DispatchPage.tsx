@@ -72,7 +72,7 @@ export function DispatchPage({ state }: { state: AppState }): React.JSX.Element 
                   {running.map((r) => (
                     <tr key={r.id} className="hover:bg-muted/30">
                       <td className="py-2.5 font-medium">{ROLE_LABELS[r.role] ?? r.role}</td>
-                      <td className="py-2.5">agy</td>
+                      <td className="py-2.5">{r.provider === 'codex' ? 'Codex' : r.provider === 'copilot' ? 'Copilot' : 'agy'}</td>
                       <td className="py-2.5">{r.model}</td>
                       <td className="py-2.5 text-muted-foreground">{r.account || '—'}</td>
                       <td className="py-2.5 tabular-nums text-muted-foreground">
@@ -120,7 +120,11 @@ export function DispatchPage({ state }: { state: AppState }): React.JSX.Element 
                       rec.provider && rec.model
                         ? rec.provider === 'claude'
                           ? `Claude ${rec.model}`
-                          : `agy · ${rec.model}`
+                          : rec.provider === 'codex'
+                            ? `Codex · ${rec.model}`
+                            : rec.provider === 'copilot'
+                              ? `Copilot · ${rec.model}`
+                              : `agy · ${rec.model}`
                         : rec.provider ?? rec.model ?? '—'
                     return (
                       <tr key={rec.id} className="hover:bg-muted/30">

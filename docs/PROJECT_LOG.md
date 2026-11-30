@@ -33,6 +33,7 @@
 
 ### 待辦
 
+- Codex 多帳號管理（`docs/work/codex-accounts/`）：T-1～T-7 與實作審查修正完成，未 commit；真實切換、非使用中帳號 refresh、`codex exec --no-daemon` 派工需第二個 ChatGPT 帳號與真 codex 實測。
 - 使用者實測外部 CLI 切換：更新整合、重開現有 claude；不重啟模式（換帳號後執行中 claude 用新帳號、rate_limit 停下的自動送「繼續」）；restart 模式的 herdr 原視窗接續。
 - 使用者實測 Electron 版：瀏覽器登入新增兩個帳號、用量總覽（含非使用中帳號 refresh）、手動切換、安裝整合、託管 claude、調低門檻觸發自動切換。
 - 實作 diff 審查（使用者要求驗證時）。
@@ -101,3 +102,25 @@
 - 使用者選擇「全部改（含 repo 與資料夾）」、名稱 SwitchPilot（`docs/work/rename-switchpilot/`）→ 介面／exe／appId 改名；`~/.claude-switcher` 啟動時搬到 `~/.switchpilot` 並留 junction（失敗沿用舊資料夾、下次再試；殘留舊資料夾改名保留後補 junction）；每次啟動把 settings.json 中舊 bin 路徑改寫；環境變數 `SWITCHPILOT_*`（舊名後備）；移除舊開機啟動登錄值；updater 改新 repo 並接受新舊資產名。規格審查 7 條全採用；Sonnet 實作；實作審查無高、採用 3 條。
 - 使用者要求 5 小時與每週門檻分開調整（`docs/work/split-threshold/`）→ 新增 `threshold_weekly`（缺少時沿用 `threshold`；Python 版只讀 `threshold` 不受影響），自動切換、可用性、最早可用、重置卡恢復、switcher-run 全部依視窗門檻；設定頁兩個滑桿、用量條依視窗門檻上色。Sonnet 實作。typecheck 通過、612 個測試通過。
 - 使用者同意改 repo 名稱並發布 v1.2.0 → commit `9d650e8` 推送；repo 改名為 `gordonpow/SwitchPilot`（確認舊 API 網址轉址後回傳 v1.2.0）；打包 `SwitchPilot 1.2.0.exe`（假資料截圖確認名稱與兩個門檻滑桿），發布 v1.2.0 預覽版；並提供改名後的 Threads 貼文。
+- 使用者詢問可否加入 Codex 與 Copilot 帳號 → 先做 Codex（`docs/work/codex-accounts/`）。範圍：多帳號 slot 與手動切換、額度顯示、自動切換、routing 派工；只支援 ChatGPT 訂閱登入。使用者安裝 codex-cli 0.169.0 並登入後實測：`auth.json` 結構、用量 API `chatgpt.com/backend-api/wham/usage`（5 小時／每週 `used_percent`、`reset_at`）、背景 app-server。需求文件草稿完成，待確認 AC；live 切換與 token refresh 需第二個帳號實測。
+
+### 2026-11-17
+
+- 使用者只有一個 ChatGPT 帳號，選擇「全部做，切換部分未實測」；自動切換選「用完才切，達門檻只通知」。規格經 Sonnet 審查 12 條全採用（白名單程序分類、refresh 整段持跨程序鎖、未儲存登入防護、codexTick 獨立於 Claude tick 等）。
+- 實作：T-1～T-3（`codexauth`、`codexaccounts`、`codexusage`、`codexprocs`、`codexmonitor`＋測試）由 agy Flash 完成、主對話查證修正；typecheck 通過、688 個測試通過。T-4（controller／IPC）交給 Sonnet 子代理，暫停時未回報。使用者要休息，交接報告在 `docs/work/codex-accounts/HANDOFF.md`。全部未 commit。
+- 下午接續（18:25 起）：T-4 controller 由 Sonnet 子代理接續完成（29 個測試）；T-5 UI 的 `CodexSection`＋介面文字由 agy Flash、頁面接線由主對話，mock 與未安裝兩張截圖確認；T-6 switcher-run codex 派工、RoutingPanel、DispatchPage 由 Sonnet 子代理完成（14 個測試，拆出無網路的 `codexusagecache.ts`）。主對話修正：登入完成／失敗後「關閉」無法回到 idle；agy 的換帳號／登入檢查改為只看 agy 派工（codex 派工不再擋 agy）；dispatch 執行中列表帶 provider、codex 帳號。加入 codex 後全套測試偶發失敗（基準 HEAD 6 次全過）→ `useTempEnv` 的 `rmSync` 加重試、agy restore 測試等待非同步結果，之後連跑多次全過。typecheck 通過、731 個測試通過。T-7：CLAUDE.md 新增 Codex 一節與 scripts import 規則。
+- 實作審查（Sonnet）12 條，主對話以真 codex `codex exec --help` 確認最嚴重的一條：`--no-daemon` 不存在（派工每次都會失敗）。Sonnet 子代理修 11 條：移除 `--no-daemon`、登入清理不殺別處的 `codex login`、取鎖後重查派工、換檔失敗仍接續並設重試間隔、codex.lock stale 10 分鐘與輪詢 5 分鐘上限、apikey 登入拒絕切換、登入 pid 存活才殺、`codexHome` 讀 `CODEX_HOME`、壞檔錯誤不帶內容、`markCodexExhausted` 持鎖、測試不跑真 codex（vitest 設 `SWITCHPILOT_TEST=1`）。未改：未知子指令視為互動式（無法和提示文字區分）。typecheck、build 通過，743 個測試連跑 3 次全過；switcher-run.cjs 不含任何網路端點。
+
+### 2026-11-18
+
+- 使用者回報看不到 Codex 帳號登入頁面 → 原因：執行中的是 11/16 打包的 `SwitchPilot 1.2.0.exe`，Codex 功能在之後才實作（尚未 commit）。使用者要求改為 1.3.0 重新打包 → `package.json` 版本改 1.3.0；typecheck 通過、743 個測試通過；產出 `app/dist/SwitchPilot 1.3.0.exe`。未 commit、未發布。
+- 使用者要求再加上 Copilot 登入（`docs/work/copilot-accounts/`），範圍比照 Codex 全部做，只有一個帳號、切換標為未實測。實測（使用者同意以真實 token 發一次唯讀請求）：Copilot CLI 1.0.113 在 `%LOCALAPPDATA%\GitHubCopilotCLI\copilot.exe`（不在 PATH）；token `gho_…` 存在認證管理員 `https://github.com:<login>.copilot-cli`（UTF-16LE）；`~/.copilot/config.json` 有 `//` 註解與 `lastLoggedInUser`；額度 API `api.github.com/copilot_internal/user` 回 `premium_interactions`（學生方案 200 次／月，12/1 重置）；`session-state/<id>/inuse.<pid>.lock` 對應 PID 與 session。
+- 規格經 Sonnet 審查 10 條全採用（`provider !== 'codex'` 三處會把 copilot 派工算成 agy、copilot 不在 PATH 需絕對路徑、互動判斷改子指令黑名單、不認單獨 429 等）。實作：T-1、T-2、T-5 由 agy Flash（主對話修測試與型別、截圖查證），T-3、T-4、T-6 由 Claude Sonnet 子代理。實作審查（Sonnet）8 條全採用並修正（額度錯誤時重跑同帳號、取消登入競態、雙擊啟動兩個登入、逾時 abort 未接續、新分頁引號、exe 引號、switcher-run 間接打包 copilotcred、刪除後仍寫快取）。typecheck 通過、893 個測試通過；mock 與未安裝兩張截圖確認 GitHub 分組。CLAUDE.md 新增 Copilot 一節。全部未 commit、未打包。
+- 使用者反映 GitHub 發布頁只看到 tag → 原因：5 個 release 全是 Pre-release，沒有 Latest，首頁 Releases 區塊不顯示。經同意以 `gh release edit v1.2.0 --prerelease=false --latest` 將 v1.2.0 改為正式版（Latest）。
+
+### 2026-11-29
+
+- 使用者要求：自動整理上下文的清除模式，送 /clear 前先叫 AI 存工作階段、摘要、對話紀錄的 .md，再清除。存放位置選 `docs/handoff/`；清除後是否自動讀檔接續由使用者在設定頁選。
+- 實作（M 級，主對話）：`auto_compact` 新增 `save_before_clear`（預設 true）、`resume_after_clear`（預設 false）。controller 新增 `processPendingHandoff` 狀態機：先注入存檔提示（檔名 `docs/handoff/handoff-<YYYYMMDD-HHmmss>.md`），存檔回合 stop 且 idle 後才送 /clear；期間有新輸入、stopfailure、600 秒逾時或 claude 結束就放棄並 log 警告；開啟接續時 /clear 後 3 秒且 idle（以 pid 比對）送讀檔提示。設定頁在清除模式下顯示兩個開關。
+- 實作審查（Sonnet）9 條，採用 7 條：存檔期間設定變更就放棄；送 /clear 前確認紀錄檔確實存在（AI 沒寫出就不清除）；接續提示須等 session id 已改變；新 session 已有使用者輸入就不送接續；接續失敗／逾時寫 log；對話被切換時的放棄原因。不採用：`compactInFlight` 時跳過整個 tick（tick 不重入，影響小）、app 重啟後不續做（保守行為）。typecheck 通過、900 個測試通過。未 commit。
+- 使用者要求發布，中途改為只打包 → `app/dist/SwitchPilot 1.3.0.exe` 執行中被鎖住，改輸出到 `app/dist-release/SwitchPilot 1.3.0.exe`（含清除前存紀錄功能）。`app/.gitignore` 加入 `*.tsbuildinfo`。未 commit、未發布。

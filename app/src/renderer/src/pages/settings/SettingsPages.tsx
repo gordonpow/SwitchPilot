@@ -160,6 +160,44 @@ function AutoCompactSection({ ac }: { ac: AutoCompactConfig }): React.JSX.Elemen
               <span className="text-pretty">{t('settings.compact.clearWarning')}</span>
             </div>
           )}
+          {ac.action === 'clear' && (
+            <>
+              <div className="flex items-center justify-between gap-3 pt-1">
+                <div className="space-y-0.5">
+                  <Label htmlFor="compact-save-before-clear">
+                    {t('settings.compact.saveBeforeClear')}
+                  </Label>
+                  <p className="text-xs text-pretty text-muted-foreground">
+                    {t('settings.compact.saveBeforeClearDesc')}
+                  </p>
+                </div>
+                <Switch
+                  id="compact-save-before-clear"
+                  checked={ac.save_before_clear}
+                  onCheckedChange={(v) => void patch({ save_before_clear: v })}
+                />
+              </div>
+              <div className="flex items-center justify-between gap-3 pt-1">
+                <div className="space-y-0.5">
+                  <Label
+                    htmlFor="compact-resume-after-clear"
+                    className={ac.save_before_clear ? '' : 'text-muted-foreground'}
+                  >
+                    {t('settings.compact.resumeAfterClear')}
+                  </Label>
+                  <p className="text-xs text-pretty text-muted-foreground">
+                    {t('settings.compact.resumeAfterClearDesc')}
+                  </p>
+                </div>
+                <Switch
+                  id="compact-resume-after-clear"
+                  checked={ac.resume_after_clear}
+                  disabled={!ac.save_before_clear}
+                  onCheckedChange={(v) => void patch({ resume_after_clear: v })}
+                />
+              </div>
+            </>
+          )}
           <div className="flex items-center justify-between gap-3 pt-1">
             <div className="space-y-0.5">
               <Label

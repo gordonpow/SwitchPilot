@@ -48,6 +48,7 @@ describe('Controller', () => {
       scriptsDir: scriptsDir(),
       findNode: () => process.execPath,
       disablePoll: false,
+      findCodex: async () => null,
       cli: {
         listProcesses: async () => [],
         kill: async () => true,
@@ -449,6 +450,7 @@ describe('Controller', () => {
     expect(state.dispatch.running[0]).toEqual({
       id: 'run-test-1',
       role: 'implement',
+      provider: 'agy',
       model: 'gemini-3.8-flash-high',
       account: 'test@example.com',
       cwd: 'C:\\test',
@@ -492,6 +494,7 @@ describe('Controller fetchImpl', () => {
     const c = new Controller({
       findNode: () => process.execPath,
       disablePoll: false,
+      findCodex: async () => null,
       fetchImpl,
       cli: {
         listProcesses: async () => [],
